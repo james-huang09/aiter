@@ -116,6 +116,23 @@ NETWORKS = {
         "smallop_quant": "a4w4",
         "fmoe_csv": "aiter/configs/model_configs/dsv41_fp4_tuned_fmoe.csv",
     },
+    # MiniMax-M4 (hidden 7168, inter 5120, 384 routed experts, top-4), aligned with
+    # MegaMoEV2's M4 layout: SwiGLU-OAI (AITER ActivationType.Swiglu) clamped at 7,
+    # and BF16 combine rows, so node partials stay BF16 (comm_quant "none").  No
+    # fused_moe table carries its shape (the DSv4 a8w4 table stands in): run the
+    # small-op baseline with --allow-tune-miss.
+    "m4": {
+        "model_dim": 7168,
+        "inter_dim": 5120,
+        "experts": 384,
+        "topk": 4,
+        "activation": "swigluoai",
+        "swiglu_limit": 7.0,
+        "smallop_quant": "a8w4",
+        "comm_quant": "none",
+        "fused_quant": "a8w4",
+        "fmoe_csv": "aiter/configs/model_configs/dsv4_fp8fp4_tuned_fmoe.csv",
+    },
 }
 # torchrun owns the physical EP size; ordinary Python retains the EP16 default.
 EP_SIZE = int(os.environ.get("WORLD_SIZE", "16"))
@@ -154,7 +171,7 @@ def parse_args(argv=None):
     p.add_argument("--inter-dim", type=int)
     p.add_argument("--experts", type=int)
     p.add_argument("--topk", type=int)
-    p.add_argument("--activation", "--act", choices=("silu", "situv2"))
+    p.add_argument("--activation", "--act", choices=("silu", "situv2", "swigluoai"))
     p.add_argument("--situ-beta", type=float, default=1.0)
     p.add_argument("--situ-linear-beta", type=float, default=1.0)
     p.add_argument("--tpr-list", default="512", help="tokens per rank, comma separated")
@@ -201,8 +218,9 @@ def parse_args(argv=None):
     p.add_argument(
         "--comm-quant",
         choices=("fp8", "none"),
-        default="fp8",
-        help="node-partial format: fp8 quantizes both local and remote partials; none keeps BF16",
+        default=None,
+        help="node-partial format: fp8 quantizes both local and remote partials; none keeps "
+        "BF16 (default: the network's, else fp8)",
     )
     p.add_argument("--smallop-quant", choices=("a4w4", "a8w4"))
     p.add_argument(
@@ -212,7 +230,12 @@ def parse_args(argv=None):
         help="MORI dispatch/combine for the reference and small-op; v2_ll requires a8w4",
     )
     p.add_argument("--mori-num-qp", type=int, default=8)
-    p.add_argument("--fused-quant", choices=("a4w4", "a8w4"), default="a4w4")
+    p.add_argument(
+        "--fused-quant",
+        choices=("a4w4", "a8w4"),
+        default=None,
+        help="fused path quant (default: the network's, else a4w4)",
+    )
     p.add_argument(
         "--max-recv-routes-per-rank",
         type=int,
@@ -283,6 +306,10 @@ def parse_args(argv=None):
     if "RANK" in os.environ and len(args.networks) != 1:
         p.error("a torchrun worker runs one network")
     args.network = args.networks[0]
+    if args.comm_quant is None:
+        args.comm_quant = NETWORKS[args.network].get("comm_quant", "fp8")
+    if args.fused_quant is None:
+        args.fused_quant = NETWORKS[args.network].get("fused_quant", "a4w4")
     args.paths = split_choices(p, "--paths", args.paths, ("fused", "smallop"))
     args.timing = split_choices(
         p, "--timing", args.timing, ("total", "breakdown", "none")
@@ -395,8 +422,8 @@ class Shape:
             raise ValueError("experts must be a positive multiple of the EP size")
         if not 1 <= self.topk <= 16:
             raise ValueError("topk must be in [1, 16] for the rank-slot ABI")
-        if self.activation not in ("silu", "situv2"):
-            raise ValueError("activation must be silu or situv2")
+        if self.activation not in ("silu", "situv2", "swigluoai"):
+            raise ValueError("activation must be silu, situv2 or swigluoai")
 
     @property
     def local_experts(self) -> int:
@@ -1147,11 +1174,10 @@ class MoriSmallOp:
             if quant == "a4w4" or separated_weights
             else a8w4_weights
         )
-        self.activation = (
-            aiter.ActivationType.Situv2
-            if shape.activation == "situv2"
-            else aiter.ActivationType.Silu
-        )
+        self.activation = {
+            "situv2": aiter.ActivationType.Situv2,
+            "swigluoai": aiter.ActivationType.Swiglu,
+        }.get(shape.activation, aiter.ActivationType.Silu)
         self.gate_mode = (
             GateMode.SEPARATED.value
             if quant == "a4w4" or separated_weights
@@ -1423,7 +1449,10 @@ class MoriSmallOp:
                     gate, up = gate.clamp(max=self.swiglu_limit), up.clamp(
                         -self.swiglu_limit, self.swiglu_limit
                     )
-                activated = gate * torch.sigmoid(gate) * up
+                if shape.activation == "swigluoai":
+                    activated = gate * torch.sigmoid(1.702 * gate) * (up + 1.0)
+                else:
+                    activated = gate * torch.sigmoid(gate) * up
             aq, asc = self._quant_op(activated.bfloat16(), quant_mode="fp8")
             a = aq.float() * e8m0_to_f32(asc).repeat_interleave(32, dim=-1)
             values = ((a @ w2[expert].T) * weights[row, slot, None]).bfloat16().float()

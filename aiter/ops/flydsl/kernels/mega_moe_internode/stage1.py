@@ -24,6 +24,7 @@ after the eight communication EOS signals are acquired.
 """
 
 import math
+import os
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -151,6 +152,7 @@ def _compile_stage1(
     # post first and do not receive fanout tokens.
     split_local = bool(split_local)
     worker_blocks = WORKER_BLOCKS
+    early_payload = os.environ.get("MEGAMOE_INTERNODE_EARLY_PAYLOAD", "1") != "0"
     early_local_gmm = split_local
     fan2_shards = 16 if split_local else 0
     extra_consumers = split_local
@@ -236,18 +238,22 @@ def _compile_stage1(
         raise ValueError("Stage-1 topk must be in [1,16]")
     if BN != 256 or BM not in (32, 64, 128):
         raise ValueError("Stage-1 requires BN=256 and BM in (32, 64, 128)")
-    if activation not in ("silu", "situv2"):
-        raise ValueError("Stage-1 activation must be silu or situv2")
+    if activation not in ("silu", "situv2", "swigluoai"):
+        raise ValueError("Stage-1 activation must be silu, situv2 or swigluoai")
+    if activation == "swigluoai" and (
+        swiglu_limit is None or not float(swiglu_limit) > 0.0
+    ):
+        raise ValueError("Stage-1 swigluoai requires a positive swiglu_limit")
     situ_beta, situ_linear_beta = float(situ_beta), float(situ_linear_beta)
     if activation == "situv2" and any(
         not math.isfinite(v) or v <= 0 for v in (situ_beta, situ_linear_beta)
     ):
         raise ValueError("Stage-1 situv2 requires finite positive beta / linear_beta")
     if swiglu_limit is not None and (
-        activation != "silu" or not float(swiglu_limit) > 0.0
+        activation not in ("silu", "swigluoai") or not float(swiglu_limit) > 0.0
     ):
         raise ValueError(
-            "Stage-1 swiglu_limit applies to silu only and must be positive"
+            "Stage-1 swiglu_limit applies to silu / swigluoai only and must be positive"
         )
     # Keep the progress grid resident even when token capacity grows.
     MAX_TOKENS = int(layout.max_tokens)
@@ -499,11 +505,16 @@ def _compile_stage1(
         # Cache the base and peer stride at entry; later peer addresses use integer arithmetic.
         if const_expr(not buffer_regions):
             arena_window = cco.Window(arena_win)
-            arena_lsa_base = fx.Int64(arena_window.lsa_ptr(fx.Int32(0), fx.Int64(0)))
-            arena_lsa_stride = (
-                fx.Int64(arena_window.lsa_ptr(fx.Int32(1), fx.Int64(0)))
-                - arena_lsa_base
-            )
+            # The window fields come from a flat load, so they land in VGPRs and
+            # every buffer descriptor built on a peer address became a VGPR
+            # rsrc that LLVM legalizes with a readfirstlane waterfall loop
+            # (80 loops at TPR128, 286 at TPR1024; each also forced vmcnt(0)
+            # before the record's first remote store). They are uniform.
+            arena_lsa_base = fx.Int64(rocdl.readfirstlane(
+                T.i64, fx.Int64(arena_window.lsa_ptr(fx.Int32(0), fx.Int64(0))).ir_value()))
+            arena_lsa_stride = fx.Int64(rocdl.readfirstlane(
+                T.i64, fx.Int64(fx.Int64(arena_window.lsa_ptr(fx.Int32(1), fx.Int64(0)))
+                        - arena_lsa_base).ir_value()))
 
         def persistent_addr(name):
             address = arena_ptr + fx.Int64(off(name))
@@ -677,15 +688,20 @@ def _compile_stage1(
                     )
                 # Consumers wait only for chunk 0's num_qp ready words. Each QP publishes at
                 # least one ready word after its ordered data writes, so all data has arrived.
-                for w in range_constexpr(layout.num_qp):
-                    if post_qp == fx.Int32(w % RAIL_QPS):
+                # Ready words w = post_qp + k*RAIL_QPS: a runtime offset keeps one
+                # put_value body per k (testing post_qp == w % RAIL_QPS for every w
+                # inlined num_qp bodies, ~3k instructions at TPR128, of which
+                # only num_qp/RAIL_QPS run).
+                for k in range_constexpr((layout.num_qp + RAIL_QPS - 1) // RAIL_QPS):
+                    w = post_qp + fx.Int32(k * RAIL_QPS)
+                    if w < fx.Int32(layout.num_qp):
                         _rail.put_value(
                             dev_comm,
                             post_qp,
                             fx.Int32(remote_node),
                             window_handle("remote_chunk_ready"),
                             peer_window_off("remote_chunk_ready", remote_node)
-                            + fx.Int64(w * 8),
+                            + fx.Int64(w) * fx.Int64(8),
                             generation,
                             aggregate=True,
                         )
@@ -1384,32 +1400,78 @@ def _compile_stage1(
             # resolution, then store the results after resolution completes.
             _pl = []
 
-            def _issue_payload_loads():
-                for rr in range_constexpr(_GB_NB // WAVES):
-                    prec = wave + fx.Int32(rr * WAVES)
-                    ptok = tok0 + prec * tstride
-                    ptok_c = (ptok < ntokens).select(ptok, fx.Int32(0))
-                    q0 = ptok_c * fx.Int32(REC_BYTES // 4) + fx.Int32(REC_Q // 4)
-                    vals = []
+            def _load_rec(rr):
+                prec = wave + fx.Int32(rr * WAVES)
+                ptok = tok0 + prec * tstride
+                ptok_c = (ptok < ntokens).select(ptok, fx.Int32(0))
+                q0 = ptok_c * fx.Int32(REC_BYTES // 4) + fx.Int32(REC_Q // 4)
+                vals = []
+                for it in range_constexpr(_GB_IT):
+                    d = (lane + fx.Int32(it * 64)) * fx.Int32(4)
+                    dc = (d < fx.Int32(payload_dwords)).select(d, fx.Int32(0))
+                    vals.append(
+                        buffer_ops.buffer_load(rs, q0 + dc, vec_width=4, dtype=T.i32)
+                    )
+                sv = buffer_ops.buffer_load(
+                    rs,
+                    ptok_c * fx.Int32(REC_BYTES // 4)
+                    + fx.Int32(REC_S // 4)
+                    + (lane < fx.Int32(scale_dwords)).select(lane, fx.Int32(0)),
+                    vec_width=1,
+                    dtype=T.i32,
+                )
+                return (prec, ptok, vals, sv)
+
+            def _store_rec(rec):
+                prec, ptok, vals, sv = rec
+                if _gb_ld(fx.Int32(_GB_HIT) + prec) != fx.Int32(0):
+                    input_row = src_base + ptok
+                    if const_expr(COMPACT_INPUT):
+                        input_row = _gb_ld(fx.Int32(_GB_HIT) + prec) - fx.Int32(1)
+                    dst_payload = buffer_ops.create_buffer_resource_from_addr(
+                        _peer_addr(dest, "grouped_input_q")
+                        + fx.Int64(input_row) * fx.Int64(wire.payload_bytes),
+                        num_records_bytes=wire.payload_bytes,
+                    )
                     for it in range_constexpr(_GB_IT):
                         d = (lane + fx.Int32(it * 64)) * fx.Int32(4)
-                        dc = (d < fx.Int32(payload_dwords)).select(d, fx.Int32(0))
-                        vals.append(
-                            buffer_ops.buffer_load(
-                                rs, q0 + dc, vec_width=4, dtype=T.i32
+                        if d < fx.Int32(payload_dwords):
+                            buffer_ops.buffer_store(
+                                vals[it], dst_payload, d, cache_modifier=_WT_PAY
                             )
+                    if lane < fx.Int32(scale_dwords):
+                        buffer_ops.buffer_store(
+                            sv,
+                            buffer_ops.create_buffer_resource_from_addr(
+                                _peer_addr(dest, "grouped_input_scale")
+                                + fx.Int64(input_row) * fx.Int64(scale_bytes)
+                            ),
+                            lane,
+                            cache_modifier=_WT_PAY,
                         )
-                    sv = buffer_ops.buffer_load(
-                        rs,
-                        ptok_c * fx.Int32(REC_BYTES // 4)
-                        + fx.Int32(REC_S // 4)
-                        + (lane < fx.Int32(scale_dwords)).select(lane, fx.Int32(0)),
-                        vec_width=1,
-                        dtype=T.i32,
-                    )
-                    _pl.append((prec, ptok, vals, sv))
 
-            _issue_payload_loads()
+            _NREC = _GB_NB // WAVES
+            if const_expr(early_payload):
+                # The payload rows land at grouped_input_q[input_row], which P1
+                # fixed: send them before the group-base resolution below so they
+                # overlap its remote map spins (MegaMoEV2 sends its dedup row
+                # before the counter atomics). Arrivals still follow vmcnt(0) +
+                # barrier. Copy as a pipeline with _PAY_LOOK records in flight:
+                # a record is ~(_GB_IT*4+1) VGPRs, and holding all _NREC of them
+                # (16 at tile_group 4: ~460 VGPRs) spilled every payload dword.
+                _PAY_LOOK = min(2, _NREC)
+                _inflight = []
+                for rr in range_constexpr(_NREC):
+                    _inflight.append(_load_rec(rr))
+                    if const_expr(len(_inflight) > _PAY_LOOK):
+                        _store_rec(_inflight.pop(0))
+                for rec in _inflight:
+                    _store_rec(rec)
+            else:
+                # Issue all payload/scale loads first, overlapping group-base
+                # resolution; store them after resolution completes.
+                for rr in range_constexpr(_NREC):
+                    _pl.append(_load_rec(rr))
             # Resolve physical bases for at most two groups covered by [seg,seg+n).
             # P2 already claimed group heads, so this phase only waits, avoiding per-row
             # remote map reads. Two threads per expert resolve the first/last groups;
@@ -1515,32 +1577,9 @@ def _compile_stage1(
                     grow,
                     cache_modifier=_WT_META,
                 )
-            for prec, ptok, vals, sv in _pl:
-                if _gb_ld(fx.Int32(_GB_HIT) + prec) != fx.Int32(0):
-                    input_row = src_base + ptok
-                    if const_expr(COMPACT_INPUT):
-                        input_row = _gb_ld(fx.Int32(_GB_HIT) + prec) - fx.Int32(1)
-                    dst_payload = buffer_ops.create_buffer_resource_from_addr(
-                        _peer_addr(dest, "grouped_input_q")
-                        + fx.Int64(input_row) * fx.Int64(wire.payload_bytes),
-                        num_records_bytes=wire.payload_bytes,
-                    )
-                    for it in range_constexpr(_GB_IT):
-                        d = (lane + fx.Int32(it * 64)) * fx.Int32(4)
-                        if d < fx.Int32(payload_dwords):
-                            buffer_ops.buffer_store(
-                                vals[it], dst_payload, d, cache_modifier=_WT_PAY
-                            )
-                    if lane < fx.Int32(scale_dwords):
-                        buffer_ops.buffer_store(
-                            sv,
-                            buffer_ops.create_buffer_resource_from_addr(
-                                _peer_addr(dest, "grouped_input_scale")
-                                + fx.Int64(input_row) * fx.Int64(scale_bytes)
-                            ),
-                            lane,
-                            cache_modifier=_WT_PAY,
-                        )
+            if const_expr(not early_payload):
+                for rec in _pl:
+                    _store_rec(rec)
             gpu.barrier()
             # Report group arrivals after all waves' remote metadata/payload stores complete.
             # [seg,seg+n) spans at most two groups, as assumed by _GB_PH's first/last resolution.
@@ -2303,28 +2342,33 @@ def _compile_stage1(
                 a_dtype=A_DTYPE,
             )
             if const_expr(group_ready):
-                # Every wave's write-through h1 stores retired, then one count
-                # per job; the group's last job publishes the generation.
+                # Every wave's write-through h1 stores retire here; the job's
+                # group count is taken by the next _rq_claim after its barrier,
+                # in the same round trip as the claim atomic.
                 fx.rocdl.s_waitcnt(vmcnt=0)
-                gpu.barrier()
-                if tx == fx.Int32(0):
-                    gr_g = job // fx.Int32(GNB)
-                    gr_sync = local_addr("h1_grp_sync")
-                    gr_old = fx.Int32(
-                        comm.atomic_add_agent(
-                            gr_sync + fx.Int64(gr_g) * fx.Int64(4), fx.Int32(1)
-                        )
-                    )
-                    if gr_old == fx.Int32(GNB - 1):
-                        # Relaxed: the other jobs' h1 stores retired write-through
-                        # before their counts; no L2 write-back is needed.
-                        comm.store_i32_global_system_relaxed(
-                            gr_sync + fx.Int64(gr_g) * fx.Int64(4), fx.Int32(0)
-                        )
-                        comm.store_i32_global_system_relaxed(
-                            gr_sync + fx.Int64(gr_g + fx.Int32(GR_N)) * fx.Int64(4),
-                            fx.Int32(generation),
-                        )
+
+        def _gr_count_issue(job, inc):
+            # One count per GEMM1 job (tx 0, after the CTA barrier that follows
+            # every wave's vmcnt(0)); returns the old count (waited at first use).
+            gr_g = job // fx.Int32(GNB)
+            return comm.atomic_add_agent_deferred(
+                local_addr("h1_grp_sync") + fx.Int64(gr_g) * fx.Int64(4), inc
+            )
+
+        def _gr_count_finish(job, gr_old):
+            # The group's last job publishes the generation.
+            gr_g = job // fx.Int32(GNB)
+            gr_sync = local_addr("h1_grp_sync")
+            if gr_old == fx.Int32(GNB - 1):
+                # Relaxed: the other jobs' h1 stores retired write-through
+                # before their counts; no L2 write-back is needed.
+                comm.store_i32_global_system_relaxed(
+                    gr_sync + fx.Int64(gr_g) * fx.Int64(4), fx.Int32(0)
+                )
+                comm.store_i32_global_system_relaxed(
+                    gr_sync + fx.Int64(gr_g + fx.Int32(GR_N)) * fx.Int64(4),
+                    fx.Int32(generation),
+                )
 
         # GMM1 consumers.
         # Originally only 120 tickets >= ESSENTIAL_CTAS computed GMM1. Eight comm and
@@ -2347,10 +2391,25 @@ def _compile_stage1(
             rq_ha = local_addr("gmm1_job_head") + fx.Int64(9 * 4)
             rq_go = fx.Int32(1) == fx.Int32(1)
 
-            def _rq_claim():
+            def _rq_claim(prev_job):
                 gpu.barrier()
                 if tx == fx.Int32(0):
-                    rq_j = fx.Int32(comm.atomic_add_agent(rq_ha, fx.Int32(1)))
+                    # The previous job's group count and this claim go out
+                    # together: one atomic round trip at the job boundary.
+                    if const_expr(group_ready):
+                        # No branch between the two atomics (a branch made LLVM wait
+                        # for the first before issuing the second): with no previous
+                        # job the count adds 0 to group 0's word.
+                        gr_has = prev_job >= fx.Int32(0)
+                        gr_job = gr_has.select(prev_job, fx.Int32(0))
+                        gr_old = _gr_count_issue(gr_job, gr_has.select(fx.Int32(1), fx.Int32(0)))
+                        rq_j = comm.atomic_add_agent_deferred(rq_ha, fx.Int32(1))
+                        rocdl.sched_barrier(0)
+                        rq_j = fx.Int32(rocdl.readfirstlane(T.i32, rq_j.ir_value()))
+                        if gr_has:
+                            _gr_count_finish(gr_job, gr_old)
+                    else:
+                        rq_j = fx.Int32(comm.atomic_add_agent(rq_ha, fx.Int32(1)))
                     rq_q = rq_j // fx.Int32(GNB)
                     rq_valid = rq_q < fx.Int32(GR_N)
                     rq_safe_q = rq_valid.select(rq_q, fx.Int32(0))
@@ -2419,12 +2478,14 @@ def _compile_stage1(
                 )
                 return rq_job
 
+            rq_prev = fx.Int32(-1)
             while rq_go:
-                rq_job = _rq_claim()
+                rq_job = _rq_claim(rq_prev)
                 rq_has = rq_job >= fx.Int32(0)
                 if rq_has:
                     _run_gemm1_job(rq_job)
                 rq_go = rq_has
+                rq_prev = rq_job
             if tx == fx.Int32(0):
                 # In the fused path, 248 CTAs wait here after fanout for global sealing.
                 # Back off polling to avoid competing with active fanout and credit CTAs for memory.

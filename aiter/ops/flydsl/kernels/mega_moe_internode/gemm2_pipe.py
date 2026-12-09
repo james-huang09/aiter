@@ -46,6 +46,9 @@ def gemm2_compute_pipe(
     NW=4,
     a_dtype="fp8",
     b_stages=3,
+    ready_fn=None,
+    tail_fn=None,
+    done_fn=None,
 ):
     """gemm2_compute_v2 with the K loop unrolled at compile time (K = INTER_MAX).
 
@@ -55,6 +58,15 @@ def gemm2_compute_pipe(
     DMA and the ds_reads with per-slot alias scopes and a bare s_barrier, so LLVM
     does not wait for every outstanding LDS DMA before reading one slot. The
     caller must not issue A loads itself.
+
+    ready_fn: called after the W2 prologue loads are issued and before anything
+    that reads the unit's h1 rows (A and A scales). W2 does not depend on
+    Stage1, so its first stages are in flight during the caller's group-ready
+    wait. ready_fn must end in a CTA barrier; it may return a callable, run
+    after the A prologue is issued (work that may wait on its own loads).
+    tail_fn: called a few K steps before the end (after that step's loads);
+    done_fn: called after the closing vmcnt(0), before the closing barrier.
+    The caller uses them to fetch the next ticket during this unit.
     """
     assert a_dtype in ("fp8", "fp4") and BK == 256 and BM >= 32 and NW in (4, 8)
     assert aStages >= 2 and b_stages >= 2
@@ -261,8 +273,16 @@ def gemm2_compute_pipe(
         for _ in range_constexpr(b_stages)
     ]
 
-    def issue_b(kt):
+    def issue_b(kt, w2=True, a_sc=True):
         s = kt % b_stages
+        if const_expr(a_sc and not w2):
+            for sub in range_constexpr(kScaleSubBlocks):
+                fx.copy(
+                    sc_copy_atom,
+                    ascale_views[sub][lane_div_16, lane_mod_16, kt, None],
+                    st_sa[s][sub],
+                )
+            return
         for j in range_constexpr(numAccN):
             for half in range_constexpr(kHalves):
                 st_bq[s][j][half].store(
@@ -284,12 +304,13 @@ def gemm2_compute_pipe(
                 bscale_views[mw][lane_div_16, lane_mod_16, kt, None],
                 st_bs[s][mw],
             )
-        for sub in range_constexpr(kScaleSubBlocks):
-            fx.copy(
-                sc_copy_atom,
-                ascale_views[sub][lane_div_16, lane_mod_16, kt, None],
-                st_sa[s][sub],
-            )
+        if const_expr(a_sc):
+            for sub in range_constexpr(kScaleSubBlocks):
+                fx.copy(
+                    sc_copy_atom,
+                    ascale_views[sub][lane_div_16, lane_mod_16, kt, None],
+                    st_sa[s][sub],
+                )
 
     zero4 = fx.full(4, 0.0, Float32)
     c_frags = [
@@ -308,10 +329,25 @@ def gemm2_compute_pipe(
         if const_expr(kt < K_TILES):
             issue_b(kt)
 
-    for kt in range_constexpr(A_AHEAD):
-        emit_a(kt)
-    for kt in range_constexpr(b_stages - 1):
-        emit_b(kt)
+    if const_expr(ready_fn is None):
+        for kt in range_constexpr(A_AHEAD):
+            emit_a(kt)
+        for kt in range_constexpr(b_stages - 1):
+            emit_b(kt)
+    else:
+        # W2 prologue first: it only needs the expert id, not Stage1's rows.
+        for kt in range_constexpr(min(b_stages - 1, K_TILES)):
+            issue_b(kt, a_sc=False)
+        rocdl.sched_barrier(0)
+        post_ready = ready_fn()
+        rocdl.sched_barrier(0)
+        for kt in range_constexpr(A_AHEAD):
+            emit_a(kt)
+        for kt in range_constexpr(min(b_stages - 1, K_TILES)):
+            issue_b(kt, w2=False)
+        if const_expr(post_ready is not None):
+            post_ready()
+    TAIL_KT = max(0, K_TILES - 3)
     for kt in range_constexpr(K_TILES):
         # A scoped volatile probe of slot kt makes LLVM wait exactly for this
         # wave's DMA into that slot (the compiler reorders the B loads, so a
@@ -328,7 +364,13 @@ def gemm2_compute_pipe(
         rocdl.s_barrier()
         rocdl.sched_barrier(0)
         emit_a(kt + A_AHEAD)
+        # Keep the A DMA ahead of this step's B loads: vmcnt retires in issue
+        # order, and LLVM put the DMA last, so waiting for A(kt) also waited for
+        # B(kt+1) and the 4th B stage bought no lookahead (t128 ISA).
+        rocdl.sched_barrier(0)
         emit_b(kt + b_stages - 1)
+        if const_expr(tail_fn is not None and kt == TAIL_KT):
+            tail_fn()
         rocdl.sched_barrier(0)
         read_a(kt)
         s = kt % b_stages
@@ -354,6 +396,9 @@ def gemm2_compute_pipe(
         rocdl.sched_barrier(0)
     # The epilogue reuses the A ring as its accumulator slab.
     fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0)
+    if const_expr(done_fn is not None):
+        rocdl.sched_barrier(0)
+        done_fn()
     rocdl.s_barrier()
     accm_vecs = [
         [c_frags[i][J].load() for J in range(numAccN)] for i in range(kMChunks)

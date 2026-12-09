@@ -33,6 +33,7 @@ by num_qp*chunk, rather than imposing the reference implementation's
 "no tail transport here" divisibility restriction.
 """
 
+import os
 from types import SimpleNamespace
 
 import flydsl.compiler as flyc
@@ -76,6 +77,90 @@ BK = 256
 NUM_XCD = 8
 
 
+def _store_global_x4_wt(addr, vec_i32x4):
+    """One 16-byte system write-through store (sc0 sc1 nt, pay_cm 19) at a per-lane
+    64-bit address. Raw asm: FlyDSL's ptr_store has no cache-policy operand, and a
+    buffer store needs one wave-uniform resource while these rows go to different
+    peers. The hazard recognizer cannot see into inline asm, and gfx950 needs two
+    wait states before a VALU may overwrite the data VGPRs of a wide store
+    (as gemm_a16w16_gfx950_utils.store_global_f32_vec)."""
+    from flydsl._mlir.dialects import llvm as _llvm
+
+    ptr_ty = fx.PointerType.get(fx.Int8.ir_type, fx.AddressSpace.Global, 1)
+    _llvm.InlineAsmOp(
+        None,
+        [fx.to_llvm_ptr(fx.inttoptr(ptr_ty, fx.Int64(addr))), vec_i32x4.ir_value()],
+        "global_store_dwordx4 $0, $1, off sc0 sc1 nt\n\ts_nop 1",
+        "v,v",
+        has_side_effects=True,
+    )
+
+
+# fmt: off
+def _scatter_bf16_rows_wide(lds_acc_base, n_block_idx, wave, lane, *, BM, BN, NW4, npes, topk,
+    log2_max_tok, mask_max_tok, recv_cap, token_nbytes, lds_packed_off, lds_weight_off,
+    lds_peer_off, gpus_per_node):
+# fmt: on
+    """Weighted BF16 rows of the LDS-staged f32 tile, stored by every lane (MegaMoEV2
+    _scatter_bf16_rows_wide): lane l of wave w stores 8 columns (16 B) of tile row
+    ``it * NW4 * rpw + w * rpw + l // (BN // 8)``, so one store covers ``rpw = 64 //
+    (BN // 8)`` rows where the per-wave scatter covers one row with BN // 8 lanes.
+    Each lane reads its row's route, weight and peer base from LDS itself (no
+    readfirstlane chain per row); every pass's LDS reads are issued before the
+    first store; invalid rows are masked off. Same f32(acc) * f32(weight) rounded
+    once to BF16 at the same destination byte, so the rows are bitwise the same.
+    """
+    vec = 8
+    tpr = BN // vec
+    rpw = 64 // tpr
+    rows_per_pass = NW4 * rpw
+    col = (lane % fx.Int32(tpr)) * fx.Int32(vec)
+    # Opaque zero (n_block_idx >= 0) makes the row addresses per-unit values:
+    # as loop invariants MachineLICM hoisted every pass's LDS meta/acc address
+    # out of the persistent unit loop and spilled them under GEMM2 pressure
+    # (t1024: 15+9 scratch reloads at the packed/weight reads). MegaMoEV2 epi_lean.
+    opq = (n_block_idx < fx.Int32(0)).select(n_block_idx, fx.Int32(0))
+    row0 = wave * fx.Int32(rpw) + lane // fx.Int32(tpr) + opq
+    col_off = n_block_idx * fx.Int32(BN * 2) + col * fx.Int32(2)
+    stores = []
+    for it in range_constexpr(BM // rows_per_pass):
+        row = row0 + fx.Int32(it * rows_per_pass)
+        row_byte_off = row * fx.Int32(4)
+        p = fx.Int32(fx.ptr_load(
+            lds_typed_ptr(fx.Int32(lds_packed_off) + row_byte_off, T.i32, align=4)))
+        weight = fx.Float32(fx.ptr_load(
+            lds_typed_ptr(fx.Int32(lds_weight_off) + row_byte_off, T.f32, align=4)))
+        t = p & fx.Int32(0x00FFFFFF)
+        if const_expr(topk <= 8):
+            s = p >> fx.Int32(24)
+        else:
+            s = p.shrui(fx.Int32(24)) & fx.Int32(0xFF)
+        owner_rank = t >> fx.Int32(log2_max_tok)
+        dest_lid = t & fx.Int32(mask_max_tok)
+        valid = (t < fx.Int32(recv_cap)) & (s < fx.Int32(topk)) & (owner_rank < fx.Int32(npes))
+        # Local rank l proxies global ranks l and 8+l (see p2p_scatter_epilog).
+        dest_pe = owner_rank & fx.Int32(gpus_per_node - 1)
+        dest_lid = (owner_rank // fx.Int32(gpus_per_node)) * fx.Int32(1 << log2_max_tok) + dest_lid
+        dest_pe_safe = valid.select(dest_pe, fx.Int32(0))
+        peer_base = fx.Int64(fx.ptr_load(
+            lds_typed_ptr(fx.Int32(lds_peer_off) + dest_pe_safe * fx.Int32(8), T.i64, align=8)))
+        v8 = fx.Vector(lds_vec_load(lds_acc_base, (row * fx.Int32(BN) + col) * fx.Int32(4),
+                                    fx.Vector.make_type(vec, fx.Float32), fx.Float32, align=16))
+        pk = fx.Vector.from_elements([v8[i] * weight for i in range_constexpr(vec)],
+                                     fx.Float32).to(fx.BFloat16)
+        slot = valid.select(dest_lid * fx.Int32(topk) + s, fx.Int32(0))
+        addr = (peer_base + fx.Int64(slot) * fx.Int64(token_nbytes) + fx.Int64(col_off))
+        stores.append((valid, addr, pk))
+    for valid, addr, pk in stores:
+
+        @flyc.jit
+        def store_valid_row():
+            if valid:
+                _store_global_x4_wt(addr, fx.Vector(pk).bitcast(fx.Int32))
+
+        store_valid_row()
+
+
 # fmt: off
 def p2p_scatter_epilog(lds_acc_base, accm, n_block_idx, wave, lane, *, N_OUT, BM, BN, npes, topk,
     log2_max_tok, mask_max_tok, recv_cap, comb_inp_nbytes, lds_packed_off, lds_weight_off,
@@ -108,6 +193,13 @@ def p2p_scatter_epilog(lds_acc_base, accm, n_block_idx, wave, lane, *, N_OUT, BM
     pay_cm = 19
     out_elem_bytes = 2
     token_nbytes = N_OUT * out_elem_bytes
+    # Every lane stores 16 B of its own row (MEGAMOE_INTERNODE_WIDE_SCATTER=0: the
+    # per-wave row loop below, BN // scatter_vec active lanes and a readfirstlane
+    # chain per row). Needs whole rows per wave-store and whole passes per tile.
+    _tpr = BN // 8
+    wide = (lds_rowptr_off is None
+            and os.environ.get("MEGAMOE_INTERNODE_WIDE_SCATTER", "1") != "0"
+            and 64 % _tpr == 0 and EP % (4 * (64 // _tpr)) == 0)
 
     for ep_pass in range_constexpr(BM // EP):
         fx.barrier()
@@ -122,6 +214,15 @@ def p2p_scatter_epilog(lds_acc_base, accm, n_block_idx, wave, lane, *, N_OUT, BM
                     lds_base_fptr[idx] = fx.Float32(vec[v])
 
         fx.barrier()
+
+        if const_expr(wide):
+            _scatter_bf16_rows_wide(
+                lds_acc_base, n_block_idx, wave, lane, BM=EP, BN=BN, NW4=4, npes=npes,
+                topk=topk, log2_max_tok=log2_max_tok, mask_max_tok=mask_max_tok,
+                recv_cap=recv_cap, token_nbytes=token_nbytes, lds_packed_off=lds_packed_off,
+                lds_weight_off=lds_weight_off, lds_peer_off=lds_peer_off,
+                gpus_per_node=gpus_per_node)
+            continue
 
         for row_iter in range_constexpr(EP // 4):
             lrow = wave + fx.Int32(row_iter * 4)
@@ -350,6 +451,8 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
     # Four B stages and three A stages.
     G2_PIPE = int(gemm2_bm) != 128
     G2_BSTAGES = 4
+    # W2 prologue before the group-ready wait + claim-ahead fetched in the K loop.
+    G2_EARLY = G2_PIPE and os.environ.get("MEGAMOE_INTERNODE_G2_EARLY", "1") != "0"
     BK = int(gemm2_bk)
     if BK != 256:
         raise NotImplementedError(f"gemm2_bk {BK}: GEMM2 K tile 256 only (one E8M0 word per K tile)")
@@ -707,18 +810,51 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                      | to_send.select(fx.Int32(-2147483648), fx.Int32(0)))
                     if TRK else land)
 
-        def run_unit(unit_bx, m_block_idx, a_row, ticket=None):
+        def run_unit(unit_bx, m_block_idx, a_row, ticket=None, slot=None):
+            if const_expr(slot is None):
+                _unit_meta(a_row, ticket)
+                _run_unit_body(unit_bx, a_row)
+                return
+            # G2_EARLY: the W2 prologue is issued before the group-ready wait
+            # (inside gemm2_compute_pipe), and the next ticket is fetched
+            # during the K loop and parked in LDS slot ``slot`` after its drain.
+            nxt_box = []
+
+            def _ready():
+                wait_group(a_row)
+                # Row metadata after the A prologue: its LDS stores wait on its loads.
+                return lambda: _unit_meta(a_row, ticket)
+
+            def _tail():
+                nxt = fx.Int32(0)
+                if tx_i32 == fx.Int32(0):
+                    nxt = comm.atomic_add_agent_deferred(ticket_ptr, fx.Int32(1))
+                nxt_box.append(nxt)
+
+            def _done():
+                # After gemm2_compute_pipe's closing vmcnt(0): no extra wait for the ticket.
+                if tx_i32 == fx.Int32(0):
+                    fx.ptr_store(
+                        nxt_box[0],
+                        lds_typed_ptr(fx.Int32(lds_claim_off) + slot * fx.Int32(4), T.i32, align=4),
+                    )
+
+            _run_unit_body(unit_bx, a_row, ready_fn=_ready, tail_fn=_tail, done_fn=_done)
+
+        def _unit_meta(a_row, ticket):
             # Row metadata (source token/slot, weight) sits at the A row's
             # physical arena row: the GBM rows of a unit are GS consecutive
             # 32-row tiles of one tile group, physically adjacent like A.
             if tx_i32 < fx.Int32(GBM):
                 sorted_pos = a_row + tx_i32
+                # Opaque zero (a_row >= 0): keeps the LDS addresses per unit, not hoisted+spilled.
+                mrow4 = (tx_i32 + (a_row < fx.Int32(0)).select(a_row, fx.Int32(0))) * fx.Int32(4)
                 packed = stids_buf[sorted_pos]
                 weight = sweights_buf[sorted_pos]
                 fx.ptr_store(
                     packed,
                     lds_typed_ptr(
-                        fx.Int32(lds_packed_off) + tx_i32 * fx.Int32(4),
+                        fx.Int32(lds_packed_off) + mrow4,
                         T.i32,
                         align=4,
                     ),
@@ -726,20 +862,23 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                 fx.ptr_store(
                     weight,
                     lds_typed_ptr(
-                        fx.Int32(lds_weight_off) + tx_i32 * fx.Int32(4),
+                        fx.Int32(lds_weight_off) + mrow4,
                         T.f32,
                         align=4,
                     ),
                 )
                 if const_expr(sdma):
                     _sdma_row_target(packed, ticket)
+
+        def _run_unit_body(unit_bx, a_row, ready_fn=None, tail_fn=None, done_fn=None):
             unit_bx = unit_bx + wave // fx.Int32(4)  # waves 4-7: the pair's second n_block
             # fmt: off
             if const_expr(G2_PIPE):
                 accm_vecs, _m_row, n_block_idx, _n_out_rt = gemm2_compute_pipe(lds_base_i32, arg_ascale,
                     arg_bq, arg_bscale, arg_eids, arg_aq, i32_max_m_blocks, unit_bx, lane, wave, i32_inter,
                     i32_hidden, BM=GBM, BN=BN, BK=BK, INTER_MAX=inter_dim, aStages=aStages,
-                    explicit_a_row=a_row, eids_stride=GS, NW=WAVES, a_dtype=a_dtype, b_stages=G2_BSTAGES)
+                    explicit_a_row=a_row, eids_stride=GS, NW=WAVES, a_dtype=a_dtype, b_stages=G2_BSTAGES,
+                    ready_fn=ready_fn, tail_fn=tail_fn, done_fn=done_fn)
             else:
                 accm_vecs, _m_row, n_block_idx, _n_out_rt = gemm2_compute_v2(lds_base_i32, arg_ascale, arg_bq,
                     arg_bscale, arg_eids, arg_aq, i32_max_m_blocks, unit_bx, lane, wave, i32_inter, i32_hidden,
@@ -813,20 +952,23 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
             m_block = claim()
             slot = fx.Int32(1)
             while m_block < total_m_blocks:
-                nxt = fx.Int32(0)
-                if tx_i32 == fx.Int32(0):
-                    nxt = fx.Int32(comm.atomic_add_agent(ticket_ptr, fx.Int32(1)))
                 m_row0 = m_block * fx.Int32(GBM)
                 a_row = a_map_buf[m_row0 // fx.Int32(BM)] * fx.Int32(BM)
-                wait_group(a_row)
-                issue_all_a_loads(a_row)
-                if tx_i32 == fx.Int32(0):
-                    fx.ptr_store(
-                        nxt,
-                        lds_typed_ptr(fx.Int32(lds_claim_off) + slot * fx.Int32(4), T.i32, align=4),
-                    )
-                rocdl.sched_barrier(0)
-                run_unit(m_block * num_n_blocks + dyn_n0, m_block, a_row)
+                if const_expr(G2_EARLY):
+                    run_unit(m_block * num_n_blocks + dyn_n0, m_block, a_row, slot=slot)
+                else:
+                    nxt = fx.Int32(0)
+                    if tx_i32 == fx.Int32(0):
+                        nxt = fx.Int32(comm.atomic_add_agent(ticket_ptr, fx.Int32(1)))
+                    wait_group(a_row)
+                    issue_all_a_loads(a_row)
+                    if tx_i32 == fx.Int32(0):
+                        fx.ptr_store(
+                            nxt,
+                            lds_typed_ptr(fx.Int32(lds_claim_off) + slot * fx.Int32(4), T.i32, align=4),
+                        )
+                    rocdl.sched_barrier(0)
+                    run_unit(m_block * num_n_blocks + dyn_n0, m_block, a_row)
                 fx.barrier()  # epilog LDS reads vs next A-load; also publishes the slot
                 m_block = fx.Int32(rocdl.readfirstlane(T.i32, fx.ptr_load(
                     lds_typed_ptr(fx.Int32(lds_claim_off) + slot * fx.Int32(4), T.i32,
@@ -1266,22 +1408,25 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
             t = _gs(claim())
             slot = fx.Int32(1)
             while t < remote_total:
-                nxt = fx.Int32(0)
-                if tx_i32 == fx.Int32(0):
-                    nxt = fx.Int32(comm.atomic_add_agent(ticket_ptr, fx.Int32(1)))
                 m_block = tmap(t)
                 m_row0 = m_block * fx.Int32(BM)
                 a_row = a_map_buf[m_row0 // fx.Int32(32)] * fx.Int32(32) + m_row0 % fx.Int32(32)
-                wait_group(a_row)
-                issue_all_a_loads(a_row)
-                if tx_i32 == fx.Int32(0):
-                    fx.ptr_store(
-                        nxt,
-                        lds_typed_ptr(fx.Int32(lds_claim_off) + slot * fx.Int32(4), T.i32, align=4),
-                    )
-                rocdl.sched_barrier(0)
-                run_unit((m_block // fx.Int32(GS) if GS > 1 else m_block) * num_n_blocks
-                         + dyn_n0, m_block, a_row, ticket=t)
+                unit_bx = (m_block // fx.Int32(GS) if GS > 1 else m_block) * num_n_blocks + dyn_n0
+                if const_expr(G2_EARLY):
+                    run_unit(unit_bx, m_block, a_row, ticket=t, slot=slot)
+                else:
+                    nxt = fx.Int32(0)
+                    if tx_i32 == fx.Int32(0):
+                        nxt = fx.Int32(comm.atomic_add_agent(ticket_ptr, fx.Int32(1)))
+                    wait_group(a_row)
+                    issue_all_a_loads(a_row)
+                    if tx_i32 == fx.Int32(0):
+                        fx.ptr_store(
+                            nxt,
+                            lds_typed_ptr(fx.Int32(lds_claim_off) + slot * fx.Int32(4), T.i32, align=4),
+                        )
+                    rocdl.sched_barrier(0)
+                    run_unit(unit_bx, m_block, a_row, ticket=t)
                 fx.barrier()  # epilog LDS reads vs next A-load; also publishes the slot
                 if const_expr(sdma):
                     _sd_count(t, False)
@@ -1318,22 +1463,25 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                 # tickets gone it runs anyway and waits inside.
                 rdy = (t < total_m_blocks).select(fx.Int32(0), fx.Int32(1))
                 while rdy == fx.Int32(0):
-                    nxt = fx.Int32(0)
-                    if tx_i32 == fx.Int32(0):
-                        nxt = fx.Int32(comm.atomic_add_agent(ticket_ptr, fx.Int32(1)))
                     m_block = tmap(t)
                     m_row0 = m_block * fx.Int32(BM)
                     a_row = a_map_buf[m_row0 // fx.Int32(32)] * fx.Int32(32) + m_row0 % fx.Int32(32)
-                    wait_group(a_row)
-                    issue_all_a_loads(a_row)
-                    if tx_i32 == fx.Int32(0):
-                        fx.ptr_store(
-                            nxt,
-                            lds_typed_ptr(fx.Int32(lds_claim_off) + slot * fx.Int32(4), T.i32, align=4),
-                        )
-                    rocdl.sched_barrier(0)
-                    run_unit((m_block // fx.Int32(GS) if GS > 1 else m_block) * num_n_blocks
-                             + dyn_n0, m_block, a_row, ticket=t)
+                    unit_bx = (m_block // fx.Int32(GS) if GS > 1 else m_block) * num_n_blocks + dyn_n0
+                    if const_expr(G2_EARLY):
+                        run_unit(unit_bx, m_block, a_row, ticket=t, slot=slot)
+                    else:
+                        nxt = fx.Int32(0)
+                        if tx_i32 == fx.Int32(0):
+                            nxt = fx.Int32(comm.atomic_add_agent(ticket_ptr, fx.Int32(1)))
+                        wait_group(a_row)
+                        issue_all_a_loads(a_row)
+                        if tx_i32 == fx.Int32(0):
+                            fx.ptr_store(
+                                nxt,
+                                lds_typed_ptr(fx.Int32(lds_claim_off) + slot * fx.Int32(4), T.i32, align=4),
+                            )
+                        rocdl.sched_barrier(0)
+                        run_unit(unit_bx, m_block, a_row, ticket=t)
                     fx.barrier()  # epilog LDS reads vs next A-load; also publishes the slot
                     if const_expr(sdma):
                         _sd_count(t, True)
@@ -1348,22 +1496,25 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                     rdy = (t < total_m_blocks).select(r, fx.Int32(1))
                 boundary_hook()
             while t < total_m_blocks:
-                nxt = fx.Int32(0)
-                if tx_i32 == fx.Int32(0):
-                    nxt = fx.Int32(comm.atomic_add_agent(ticket_ptr, fx.Int32(1)))
                 m_block = tmap(t)
                 m_row0 = m_block * fx.Int32(BM)
                 a_row = a_map_buf[m_row0 // fx.Int32(32)] * fx.Int32(32) + m_row0 % fx.Int32(32)
-                wait_group(a_row)
-                issue_all_a_loads(a_row)
-                if tx_i32 == fx.Int32(0):
-                    fx.ptr_store(
-                        nxt,
-                        lds_typed_ptr(fx.Int32(lds_claim_off) + slot * fx.Int32(4), T.i32, align=4),
-                    )
-                rocdl.sched_barrier(0)
-                run_unit((m_block // fx.Int32(GS) if GS > 1 else m_block) * num_n_blocks
-                         + dyn_n0, m_block, a_row, ticket=t)
+                unit_bx = (m_block // fx.Int32(GS) if GS > 1 else m_block) * num_n_blocks + dyn_n0
+                if const_expr(G2_EARLY):
+                    run_unit(unit_bx, m_block, a_row, ticket=t, slot=slot)
+                else:
+                    nxt = fx.Int32(0)
+                    if tx_i32 == fx.Int32(0):
+                        nxt = fx.Int32(comm.atomic_add_agent(ticket_ptr, fx.Int32(1)))
+                    wait_group(a_row)
+                    issue_all_a_loads(a_row)
+                    if tx_i32 == fx.Int32(0):
+                        fx.ptr_store(
+                            nxt,
+                            lds_typed_ptr(fx.Int32(lds_claim_off) + slot * fx.Int32(4), T.i32, align=4),
+                        )
+                    rocdl.sched_barrier(0)
+                    run_unit(unit_bx, m_block, a_row, ticket=t)
                 fx.barrier()  # epilog LDS reads vs next A-load; also publishes the slot
                 if const_expr(sdma):
                     _sd_count(t, True)
@@ -1749,6 +1900,8 @@ def compile_stage2_node_combine(
     # Reduce units interleaved per wave step (see the reduce loop): at most 24
     # row loads in flight per wave (more intermittently ran far slower).
     RED_U = 4 if 4 * RED_BATCH <= 24 else 2
+    # Combine units interleaved per wave step: NODES partial loads per unit, same 24 cap.
+    CMB_U = max(1, min(4, 24 // NODES))
     CHUNKS_PER_WAVE = HIDDEN // (64 * VEC)  # One wave covers 512 columns.
     # Phase 1 assigns each (plane, token, hidden partition) to one wave.
     # HPARTS=CHUNKS_PER_WAVE gives exactly 512 columns per partition, avoiding
@@ -1821,7 +1974,7 @@ def compile_stage2_node_combine(
         # Layout offsets are part of the compiled-handle cache identity.
         + "_scratch" + "x".join(str(scratch[k]) for k in
                                   ("req", "sdma_epoch", "final", "chunk", "p3"))
-        + ("_sd" if sdma else "") + (f"_ru{RED_U}" if RED_U > 1 else "")
+        + ("_sd" if sdma else "") + (f"_ru{RED_U}" if RED_U > 1 else "") + f"_cu{CMB_U}"
         + ("_trf" if token_ready else "")  # token_ready implies sdma
         + ("_c1" if buffer_regions else "")
         + (f"_vl{gda_peer_stride}l{gda_peer_lane}b{lsa_peer_base}" if gda_peer_stride != 1 else "")
@@ -2127,9 +2280,17 @@ def compile_stage2_node_combine(
                       _tok.append(token)
                       _tix.append(fx.Int32(plane * MAX_TOKENS) + token)
                       _col.append((hpart * fx.Int32(64) + lane) * fx.Int32(VEC))
+                  # One lane-parallel load for the RED_U slot masks (lane j reads
+                  # unit j's), then readlane: as RED_U uniform loads LLVM
+                  # readfirstlane'd each at once, 4 serial vmcnt(0) round trips
+                  # (t1024 ISA).
+                  _ltix = _tix[0]
+                  for _j in range_constexpr(1, RED_U):
+                      _ltix = (lane == fx.Int32(_j)).select(_tix[_j], _ltix)
+                  _mv = fx.Int32(buffer_ops.buffer_load(mask_rsrc, _ltix, vec_width=1, dtype=T.i32))
                   for _j in range_constexpr(RED_U):
-                      _sm.append(_ok_u[_j].select(fx.Int32(buffer_ops.buffer_load(
-                          mask_rsrc, _tix[_j], vec_width=1, dtype=T.i32)), fx.Int32(0)))
+                      _sm.append(_ok_u[_j].select(
+                          fx.Int32(rocdl.readlane(T.i32, _mv.ir_value(), _j)), fx.Int32(0)))
                       _tot.append(fx.Vector.filled(VEC, 0.0, Float32))
                   # Follow MegaMoEv2's pipeline (intranode_kernel.py:1010-1085): issue loads into
                   # a list before accumulation, using masks rather than branches for validity.
@@ -2445,9 +2606,8 @@ def compile_stage2_node_combine(
                         comm.store_i32_global_system_relaxed(status_ptr, fx.Int32(1))
             n_cta = (wgrid - ck + total_chunks - fx.Int32(1)) // total_chunks
             sub = wbx // total_chunks
-            for u in range(sub * fx.Int32(WAVES) + wave,
-                           ck_tok * fx.Int32(HPARTS),
-                           n_cta * fx.Int32(WAVES)):
+            def _cmb_load(u):
+                # Issue one unit's partial loads; decode/sum later in _cmb_sum.
                 token = ck_first + u // fx.Int32(HPARTS)
                 hpart = u - (u // fx.Int32(HPARTS)) * fx.Int32(HPARTS)
                 col = (hpart * fx.Int32(64) + lane) * fx.Int32(VEC)
@@ -2460,69 +2620,66 @@ def compile_stage2_node_combine(
                 local_index = ((fx.Int32(local_plane * MAX_TOKENS) + token)
                                * fx.Int32(HIDDEN) + col)
                 out_index = token * fx.Int32(HIDDEN) + col
-                # FP8 mode decodes both node partials before summing; only
-                # the remote partial crossed the rail.
+                # FP8 mode decodes every node partial before summing; only
+                # the remote partials crossed the rail.
+                parts = []
                 if const_expr(RAIL_FP8):
                     _lrow = ((fx.Int32(local_plane * MAX_TOKENS) + token)
                              * fx.Int32(ACC_ROW_BYTES))
-                    _rrow = rx_row * fx.Int32(ACC_ROW_BYTES)
-                    local_packed = buffer_ops.buffer_load(
-                        accum_rsrc, (_lrow + col) // fx.Int32(4),
-                        vec_width=2, dtype=T.i32)
-                    remote_packed = buffer_ops.buffer_load(
-                        rx_rsrc, (_rrow + col) // fx.Int32(4),
-                        vec_width=2, dtype=T.i32)
-                    _lsc = buffer_ops.buffer_load(
-                        accum_rsrc,
-                        _lrow + fx.Int32(HIDDEN) + col // fx.Int32(32),
-                        vec_width=1, dtype=T.i8)
-                    _rsc = buffer_ops.buffer_load(
-                        rx_rsrc,
-                        _rrow + fx.Int32(HIDDEN) + col // fx.Int32(32),
-                        vec_width=1, dtype=T.i8)
-                    local_values = _fp8_decode8(
-                        local_packed,
-                        _lsc)
-                    remote_values = _fp8_decode8(
-                        remote_packed,
-                        _rsc)
-                else:
-                    local_packed = buffer_ops.buffer_load(
-                        accum_rsrc, local_index // fx.Int32(2),
-                        vec_width=4, dtype=T.i32)
-                    remote_packed = buffer_ops.buffer_load(
-                        rx_rsrc, out_index // fx.Int32(2),
-                        vec_width=4, dtype=T.i32)
-                    local_values = fx.Vector(local_packed).bitcast(
-                        BFloat16).to(Float32)
-                    remote_values = fx.Vector(remote_packed).bitcast(
-                        BFloat16).to(Float32)
-                totals = [fx.Float32(local_values[i]) + fx.Float32(remote_values[i])
-                          for i in range_constexpr(VEC)]
-                for _peer_index in range_constexpr(1, NODES - 1):
-                    if const_expr(RAIL_FP8):
+                    parts.append((
+                        buffer_ops.buffer_load(accum_rsrc, (_lrow + col) // fx.Int32(4),
+                                               vec_width=2, dtype=T.i32),
+                        buffer_ops.buffer_load(accum_rsrc,
+                                               _lrow + fx.Int32(HIDDEN) + col // fx.Int32(32),
+                                               vec_width=1, dtype=T.i8)))
+                    for _peer_index in range_constexpr(NODES - 1):
                         _rrow = (fx.Int32(_peer_index * RX_PEER_BYTES)
                                  + rx_row * fx.Int32(ACC_ROW_BYTES))
-                        remote_packed = buffer_ops.buffer_load(
-                            rx_rsrc, (_rrow + col) // fx.Int32(4),
-                            vec_width=2, dtype=T.i32)
-                        _rsc = buffer_ops.buffer_load(
-                            rx_rsrc, _rrow + fx.Int32(HIDDEN) + col // fx.Int32(32),
-                            vec_width=1, dtype=T.i8)
-                        remote_values = _fp8_decode8(
-                            remote_packed,
-                            _rsc)
-                    else:
-                        remote_packed = buffer_ops.buffer_load(
+                        parts.append((
+                            buffer_ops.buffer_load(rx_rsrc, (_rrow + col) // fx.Int32(4),
+                                                   vec_width=2, dtype=T.i32),
+                            buffer_ops.buffer_load(rx_rsrc,
+                                                   _rrow + fx.Int32(HIDDEN) + col // fx.Int32(32),
+                                                   vec_width=1, dtype=T.i8)))
+                else:
+                    parts.append(buffer_ops.buffer_load(
+                        accum_rsrc, local_index // fx.Int32(2), vec_width=4, dtype=T.i32))
+                    for _peer_index in range_constexpr(NODES - 1):
+                        parts.append(buffer_ops.buffer_load(
                             rx_rsrc,
                             fx.Int32(_peer_index * RX_PEER_BYTES // 4)
-                            + out_index // fx.Int32(2), vec_width=4, dtype=T.i32)
-                        remote_values = fx.Vector(remote_packed).bitcast(BFloat16).to(Float32)
-                    totals = [totals[i] + fx.Float32(remote_values[i])
-                              for i in range_constexpr(VEC)]
+                            + out_index // fx.Int32(2), vec_width=4, dtype=T.i32))
+                return out_index, parts
+
+            def _cmb_store(ok, out_index, parts):
+                totals = None
+                for p in parts:
+                    if const_expr(RAIL_FP8):
+                        vals = _fp8_decode8(p[0], p[1])
+                    else:
+                        vals = fx.Vector(p).bitcast(BFloat16).to(Float32)
+                    if const_expr(totals is None):
+                        totals = [fx.Float32(vals[i]) for i in range_constexpr(VEC)]
+                    else:
+                        totals = [totals[i] + fx.Float32(vals[i]) for i in range_constexpr(VEC)]
                 result = fx.Vector.from_elements(totals, Float32).to(BFloat16).bitcast(fx.Int32)
                 buffer_ops.buffer_store(
-                    result, out_rsrc, out_index // fx.Int32(2))
+                    result, out_rsrc, out_index // fx.Int32(2), mask=ok)
+
+            # CMB_U units per wave per step: all their partial loads go out
+            # before the first sum (one unit per step kept 2 loads in flight
+            # and paid a vmcnt(0) per 1 KiB, t1024 ISA).
+            _cstep = n_cta * fx.Int32(WAVES)
+            _cend = ck_tok * fx.Int32(HPARTS)
+            for u0 in range(sub * fx.Int32(WAVES) + wave, _cend, _cstep * fx.Int32(CMB_U)):
+                _oks, _lds = [], []
+                for _j in range_constexpr(CMB_U):
+                    uj = u0 + fx.Int32(_j) * _cstep
+                    okj = uj < _cend
+                    _oks.append(okj)
+                    _lds.append(_cmb_load(okj.select(uj, u0)))
+                for _j in range_constexpr(CMB_U):
+                    _cmb_store(_oks[_j], *_lds[_j])
             # Increment once per CTA/chunk. FINAL_DONE is local to this GPU, read by CTA0
             # at finalization, so agent scope suffices. System visibility is needed only
             # when sending peer credits, which already performs a release.

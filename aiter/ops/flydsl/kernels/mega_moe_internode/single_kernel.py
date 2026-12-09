@@ -16,6 +16,8 @@ GMM1 (all CTAs are resident, and a CTA only leaves GMM1 once every job has
 been claimed, so every awaited group is in progress).
 """
 
+import os
+
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl.expr import const_expr, gpu, rocdl
@@ -59,6 +61,11 @@ def compile_single_kernel(stage1_launch, k1_kw: dict, k2_kw: dict, k2_ctas: int)
     lds_bytes = max(int(stage1_launch.lds_bytes), int(k1.lds_bytes))
     if lds_bytes > 160 * 1024:
         raise ValueError(f"single kernel LDS {lds_bytes} exceeds 160 KiB")
+    # All 256 registers of a 2-wave/EU CTA as architectural VGPRs: with AGPRs
+    # allowed LLVM splits them 128/128 and the unrolled GEMM bodies copy
+    # between the halves (MegaMoEV2 small_m / large_m do the same).
+    # MEGAMOE_INTERNODE_AGPR0=0 restores the split (A/B only).
+    agpr0 = os.environ.get("MEGAMOE_INTERNODE_AGPR0", "1") != "0"
     kernel_name = (
         "megamoe_one_"
         + stage1_launch.kernel_name[len("megamoe_") :]
@@ -158,7 +165,8 @@ def compile_single_kernel(stage1_launch, k1_kw: dict, k2_kw: dict, k2_ctas: int)
             arg_a_tile_map, i32_local_rank, arg_output_bf16, arg_scratch, local_tokens,
             arg_expert_count, arg_sd_send, arg_sd_tb, arg_sd_plan, arg_sd_cdone, arg_tr_mcnt, arg_tr_sdprog,
             value_attrs={"rocdl.waves_per_eu": threads // 256,
-                         "rocdl.flat_work_group_size": f"{threads},{threads}"},
+                         "rocdl.flat_work_group_size": f"{threads},{threads}",
+                         **({"llvm.passthrough": [["amdgpu-agpr-alloc", "0"]]} if agpr0 else {})},
             ).launch(grid=(grid, 1, 1), block=(threads, 1, 1), stream=stream)
 
     launch.kernel_name = kernel_name

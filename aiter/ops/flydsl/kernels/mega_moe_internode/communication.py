@@ -27,6 +27,7 @@ from flydsl._mlir.dialects import rocdl as _mlir_rocdl
 
 from aiter.ops.flydsl.kernels.communication_ops_utils import (
     atomic_add_agent,
+    atomic_add_global_at,
     atomic_add_system,
     fence_system_acquire,
     fence_system_release,
@@ -219,6 +220,26 @@ def store_i32_global_system_relaxed(addr_i64, value):
         ordering=_llvm_d.AtomicOrdering.monotonic,
         syncscope="one-as",
     )
+
+
+def atomic_add_agent_deferred(addr, val):
+    """Agent-scope relaxed fetch-add that LLVM waits for at its first use only.
+
+    comm.atomic_add_agent at a uniform address is rewritten by LLVM's
+    AMDGPUAtomicOptimizer into a wave scan whose result readfirstlane follows
+    the atomic at once, so a claim-ahead ticket was waited on where it was
+    issued (seen in the t1024 ISA) and two atomics in a row cost two round
+    trips. The optimizer only handles uniform pointers: adding an opaque VGPR
+    zero (asm results are divergent) keeps it off, and the atomicrmw stays a
+    normal tracked VMEM op (SIInsertWaitcnts waits at the first use; spills
+    of the result are inserted after that wait). An inline-asm atomic was
+    tried first and is unsafe: LLVM read its result before the caller's
+    explicit s_waitcnt (seen in the t128 ISA)."""
+    vzero = fx.Int64(fx.Int32(_llvm_d.InlineAsmOp(
+        ir.IntegerType.get_signless(32), [], "v_mov_b32 $0, 0", "=v",
+        has_side_effects=False).result))
+    return fx.Int32(atomic_add_global_at(fx.Int64(addr) + vzero, fx.Int32(val),
+                                         syncscope=fx.rocdl.SyncScope.Agent))
 
 
 def atomic_add_system_acq_rel(addr_i64, value):
