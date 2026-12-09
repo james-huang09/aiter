@@ -379,6 +379,11 @@ def _compile_stage1(
     # was a VGPR, spilled at t1024 and reloaded from scratch at every group
     # publish.
     G1_SGEN = bool(_g1_switch("G1_SGEN", 0))
+    # G1_W1C (item 3, cached W): W1 loaded with default cache policy instead
+    # of nt, so a later plane's job of the same expert / n-tile may still
+    # find it in L2 or MALL (t1024 split_local: local groups run during the
+    # rail wait, remote groups of the same experts after it).
+    G1_W1C = bool(_g1_switch("G1_W1C", 0))
     _RQ_PENDING = -2
 
     kh_tile = BK if A_DTYPE == "fp8" else BK // 2
@@ -514,6 +519,7 @@ def _compile_stage1(
         + ("_g1ea" if G1_EPI else "")
         + (f"_w1w{G1_WARM}" if G1_WARM else "")
         + ("_sgen" if G1_SGEN else "")
+        + ("_w1c" if G1_W1C else "")
         + ("_recv_status" if BOUNDED_RECV else "")
         # Compile rail CQ polling in CCQE mode.
         + ("_ccqe" if _rail_ccqe() else "")
@@ -2385,6 +2391,7 @@ def _compile_stage1(
                 h1_wt=group_ready,
                 a_dtype=A_DTYPE,
                 epi_all=G1_EPI,
+                w1_aux=0 if G1_W1C else 2,
                 **hooks,
             )
             if const_expr(group_ready):

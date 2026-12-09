@@ -171,6 +171,7 @@ def _gemm1_body_m16(
     epi_end_fn=None,
     epi_all=False,
     rows_lds=None,
+    w1_aux=2,
 ):
     # Hooks (stage1 G1_NEXT, all None = the original body):
     # kloop_fn: called at the start of K step kloop_kt (after the previous
@@ -214,7 +215,8 @@ def _gemm1_body_m16(
     kAStages, kSubBlocks, kMChunks, _ = _bm_constants(BM, BN, KH_TILE, K_TILES_TOTAL)
 
     BN_INT = BN // 2
-    b_aux = 2
+    # W1 buffer-load aux bits: 2 = nt (default); 0 = cached (G1_W1C).
+    b_aux = w1_aux
     # Four 16-column N subtiles per wave: two each for gate and up.
     NJ = BN // 64
     assert BN == 256, f"GMM1 BN must be 256, got {BN}"
