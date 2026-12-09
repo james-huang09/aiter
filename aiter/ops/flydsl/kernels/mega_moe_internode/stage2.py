@@ -2011,6 +2011,21 @@ def compile_stage2_node_combine(
     # quad steps and the E8M0 derived in every lane (_fp8_encode8_quad, bit-identical)
     # instead of three dependent ds_bpermute round trips per unit (_fp8_encode8).
     RQ_DPP = RAIL_FP8 and os.environ.get("MEGAMOE_INTERNODE_RQ_DPP", "0") != "0"
+    # PREPOST (MEGAMOE_INTERNODE_PREPOST, WRING only): each QP owner posts its chunk's
+    # remote-plane PUT and ready value (doorbell unrung) right after the arrival wait,
+    # while the work CTAs reduce; the chunk's last reducer then only waits for that
+    # post and rings. MORI's post is a ~10 us chain of dependent QP-state accesses
+    # (12-09 ktrace t128: "combine post" 13.1 us after the reduce); the NIC reads the
+    # source only after the doorbell, which still follows the chunk's release fence.
+    # S_WQE[peer][qp] counts: owner posted (1), worker rang (2); Phase 2 resets it.
+    PREPOST = WRING and os.environ.get("MEGAMOE_INTERNODE_PREPOST", "0") != "0"
+    # CNT_RLX (MEGAMOE_INTERNODE_CNT_RLX): bookkeeping words without release/acquire.
+    # The Phase 1 chunk-counter reset follows the chunk's release fence (a release store
+    # repeated its buffer_wbl2 sc0 sc1); the Phase 2 S_WQE reset and, with CRDEF (no
+    # finalization reads S_FINAL), the Phase 3 per-chunk / final counters only count
+    # (as with L1S): the next generation reads them after the kernel boundary.
+    CNT_RLX = os.environ.get("MEGAMOE_INTERNODE_CNT_RLX", "0") != "0"
+    P3_RLX = L1S or (CNT_RLX and CRDEF)
     _POLL64 = comm.load_i64_global_system_relaxed
     _POLL32 = comm.load_i32_global_system_relaxed
     kernel_name = (
@@ -2027,6 +2042,8 @@ def compile_stage2_node_combine(
         + ("_ccqe" if _rail_ccqe() else "")
         + ("_qr8" if RAIL_FP8 else "")
         + ("_dq" if RQ_DPP else "")
+        + ("_ppo" if PREPOST else "")
+        + ("_crx" if CNT_RLX else "")
         + f"_de{epoch_off}_" + "_".join(str(v) for v in parity_planes)
 
         # Layout offsets are part of the compiled-handle cache identity.
@@ -2311,6 +2328,38 @@ def compile_stage2_node_combine(
               inbox_rsrc_p = buffer_ops.create_buffer_resource_from_addr(
                   inbox_ptr + fx.Int64(plane * INBOX_PLANE_BYTES),
                   num_records_bytes=fx.Int32(INBOX_PLANE_BYTES))
+          if const_expr(PREPOST and plane != local_plane):  # noqa: SIM102
+              # The QP owner posts chunk bx's PUT + ready value (see PREPOST). With
+              # WRING chunk ck rides QP ck, so owner bx has at most chunk bx.
+              if _wring & (bx < fx.Int32(NUM_QP)) & (bx < total_chunks) & (wave == fx.Int32(0)):
+                  _pfirst = bx * fx.Int32(CHUNK)
+                  _ptok = _min_rt(fx.Int32(CHUNK), local_tokens - _pfirst)
+                  _povf = fx.Int32(0)
+                  if const_expr(RECV_STATUS):
+                      _povf = _node_recv_overflow()
+                  _rail.put(dev_comm, bx, fx.Int32(plane),
+                      rx_win,
+                      _rx_off
+                      + fx.Int64(destination_peer_index * RX_PEER_BYTES)
+                      + fx.Int64(_pfirst) * fx.Int64(RECORD_BYTES),
+                      accumulator_win,
+                      _accumulator_off
+                      + fx.Int64(plane * MAX_TOKENS) * fx.Int64(RECORD_BYTES)
+                      + fx.Int64(_pfirst) * fx.Int64(RECORD_BYTES),
+                      fx.Int64(_ptok) * fx.Int64(RECORD_BYTES),
+                      aggregate=True)
+                  _rail.put_value(
+                      dev_comm, bx, fx.Int32(plane), group_ready_win,
+                      _group_ready_off + fx.Int64(destination_peer_index * GROUP_PEER_BYTES)
+                      + fx.Int64(bx) * fx.Int64(8),
+                      return_generation + fx.Int64(_povf), aggregate=True)
+                  fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
+                  if lane == fx.Int32(0):
+                      comm.atomic_add_agent(
+                          arg_scratch
+                          + fx.Int64(S_WQE + peer_index * NUM_QP) * fx.Int64(4)
+                          + fx.Int64(bx) * fx.Int64(4),
+                          fx.Int32(1))
           # Keep a typed runtime range so branch rewriting preserves the loop.
           ck_start = ck_local
           if const_expr(len(_PIS) > 1):
@@ -2496,8 +2545,12 @@ def compile_stage2_node_combine(
                       # Publish the whole chunk to the NIC with one system fence.
                       comm.fence_system_release()
                       if lane == fx.Int32(0):
-                          comm.store_i32_system(
-                              arg_scratch, cnt_idx, fx.Int32(0))
+                          if const_expr(CNT_RLX):
+                              comm.store_i32_global_system_relaxed(
+                                  arg_scratch + fx.Int64(cnt_idx) * fx.Int64(4), fx.Int32(0))
+                          else:
+                              comm.store_i32_system(
+                                  arg_scratch, cnt_idx, fx.Int32(0))
                           # Phase 3 reads only the chunk's first token.
                           # Use a relaxed store: the preceding fence already wrote back data;
                           # a release store would issue buffer_wbl2 again.
@@ -2513,18 +2566,34 @@ def compile_stage2_node_combine(
                                   _wait_ready_relaxed(credit_ptr + fx.Int64(peer_index * 8),
                                                       generation - fx.Int64(2))
                           _qp = ck % fx.Int32(NUM_QP)
-                          _rail.put(dev_comm, _qp, fx.Int32(plane),
-                              rx_win,
-                              _rx_off
-                              + fx.Int64(destination_peer_index * RX_PEER_BYTES)
-                              + fx.Int64(ck_first) * fx.Int64(RECORD_BYTES),
-                              accumulator_win,
-                              _accumulator_off
-                              + fx.Int64(plane * MAX_TOKENS)
-                              * fx.Int64(RECORD_BYTES)
-                              + fx.Int64(ck_first) * fx.Int64(RECORD_BYTES),
-                              fx.Int64(ck_tok) * fx.Int64(RECORD_BYTES),
-                              aggregate=True)
+                          _pre = fx.Int32(1) == fx.Int32(0)
+                          if const_expr(PREPOST):
+                              _pre = _wring
+                          _prei = _pre.select(fx.Int32(1), fx.Int32(0))
+                          if _prei != fx.Int32(0):
+                              # PREPOST: the owner posted this chunk's PUT and ready value
+                              # (after CRDEF's credits on QP 0); wait for that, then ring.
+                              if lane == fx.Int32(0):
+                                  _pw = (arg_scratch
+                                         + fx.Int64(S_WQE + peer_index * NUM_QP) * fx.Int64(4)
+                                         + fx.Int64(_qp) * fx.Int64(4))
+                                  _pv = fx.Int32(comm.load_i32_global_system_relaxed(_pw))
+                                  while _pv < fx.Int32(1):
+                                      _pv = fx.Int32(comm.load_i32_global_system_relaxed(_pw))
+                              _rail.flush_async(dev_comm, _qp, fx.Int32(plane))
+                          if _prei == fx.Int32(0):
+                              _rail.put(dev_comm, _qp, fx.Int32(plane),
+                                  rx_win,
+                                  _rx_off
+                                  + fx.Int64(destination_peer_index * RX_PEER_BYTES)
+                                  + fx.Int64(ck_first) * fx.Int64(RECORD_BYTES),
+                                  accumulator_win,
+                                  _accumulator_off
+                                  + fx.Int64(plane * MAX_TOKENS)
+                                  * fx.Int64(RECORD_BYTES)
+                                  + fx.Int64(ck_first) * fx.Int64(RECORD_BYTES),
+                                  fx.Int64(ck_tok) * fx.Int64(RECORD_BYTES),
+                                  aggregate=True)
                           if const_expr(WRING):  # noqa: SIM102 (preserve staged DSL guards)
                               # This chunk's ready value right behind its data on
                               # the same QP, and the doorbell now rather than when
@@ -2532,7 +2601,7 @@ def compile_stage2_node_combine(
                               # and plane: no other post on the QP is in flight
                               # (CALLER_ORDERED contract), except CRDEF's credits
                               # on ctx 0, which CTA0 stamps as posted.
-                              if _wring:
+                              if _wring & (_prei == fx.Int32(0)):
                                   _ovf = fx.Int32(0)
                                   if const_expr(RECV_STATUS):
                                       _ovf = _node_recv_overflow()
@@ -2563,6 +2632,9 @@ def compile_stage2_node_combine(
               _want = _max_rt(
                   (total_chunks - bx + fx.Int32(NUM_QP - 1))
                   // fx.Int32(NUM_QP), fx.Int32(0))
+              if const_expr(PREPOST):
+                  # Its own post (see PREPOST) counts one.
+                  _want = _want + (_wring & (_want > fx.Int32(0))).select(fx.Int32(1), fx.Int32(0))
               _posted = fx.Int32(comm.load_i32_global_system_relaxed(
                   arg_scratch + fx.Int64(S_WQE + peer_index * NUM_QP) * fx.Int64(4)
                   + fx.Int64(bx) * fx.Int64(4)))
@@ -2614,9 +2686,14 @@ def compile_stage2_node_combine(
                             + fx.Int64(bx) * fx.Int64(8))).ir_value()))
                 _rail.wait(dev_comm, bx, _rail_req)
                 if lane == fx.Int32(0):
-                    comm.store_i32_system(
-                        arg_scratch, fx.Int32(S_WQE + _peer_index * NUM_QP) + bx,
-                        fx.Int32(0))
+                    if const_expr(CNT_RLX):
+                        comm.store_i32_global_system_relaxed(
+                            arg_scratch + fx.Int64(S_WQE + _peer_index * NUM_QP) * fx.Int64(4)
+                            + fx.Int64(bx) * fx.Int64(4), fx.Int32(0))
+                    else:
+                        comm.store_i32_system(
+                            arg_scratch, fx.Int32(S_WQE + _peer_index * NUM_QP) + bx,
+                            fx.Int32(0))
           # Phase 3: all CTAs perform inter-node reduction and unpermute output.
           # Both node partials are already reduced. Add and unpermute them;
           # synchronize once per CTA/chunk and distribute its work across waves.
@@ -2748,13 +2825,18 @@ def compile_stage2_node_combine(
             fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
             gpu.barrier()
             if tx == fx.Int32(0):
-                prev = fx.Int32((comm.atomic_add_agent if L1S else comm.atomic_add_agent_acq_rel)(
+                prev = fx.Int32((comm.atomic_add_agent if P3_RLX else comm.atomic_add_agent_acq_rel)(
                     arg_scratch + fx.Int64(S_P3 + ck) * fx.Int64(4),
                     fx.Int32(1)))
                 if (prev + fx.Int32(1)) == n_cta:
-                    comm.store_i32_system(
-                        arg_scratch, fx.Int32(S_P3) + ck, fx.Int32(0))
-                    _fin = fx.Int32((comm.atomic_add_system if L1S else comm.atomic_add_system_acq_rel)(
+                    if const_expr(P3_RLX and CNT_RLX):
+                        comm.store_i32_global_system_relaxed(
+                            arg_scratch + fx.Int64(S_P3) * fx.Int64(4) + fx.Int64(ck) * fx.Int64(4),
+                            fx.Int32(0))
+                    else:
+                        comm.store_i32_system(
+                            arg_scratch, fx.Int32(S_P3) + ck, fx.Int32(0))
+                    _fin = fx.Int32((comm.atomic_add_system if P3_RLX else comm.atomic_add_system_acq_rel)(
                         arg_scratch + fx.Int64(S_FINAL) * fx.Int64(4),
                         ck_tok))
                     if const_expr(CRDEF):  # noqa: SIM102 (preserve staged DSL guards)
