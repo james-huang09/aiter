@@ -99,7 +99,7 @@ def _store_global_x4_wt(addr, vec_i32x4):
 # fmt: off
 def _scatter_bf16_rows_wide(lds_acc_base, n_block_idx, wave, lane, *, BM, BN, NW4, npes, topk,
     log2_max_tok, mask_max_tok, recv_cap, token_nbytes, lds_packed_off, lds_weight_off,
-    lds_peer_off, gpus_per_node):
+    lds_peer_off, gpus_per_node, PITCH=None):
 # fmt: on
     """Weighted BF16 rows of the LDS-staged f32 tile, stored by every lane (MegaMoEV2
     _scatter_bf16_rows_wide): lane l of wave w stores 8 columns (16 B) of tile row
@@ -111,6 +111,7 @@ def _scatter_bf16_rows_wide(lds_acc_base, n_block_idx, wave, lane, *, BM, BN, NW
     once to BF16 at the same destination byte, so the rows are bitwise the same.
     """
     vec = 8
+    PITCH = BN if PITCH is None else PITCH
     tpr = BN // vec
     rpw = 64 // tpr
     rows_per_pass = NW4 * rpw
@@ -144,7 +145,7 @@ def _scatter_bf16_rows_wide(lds_acc_base, n_block_idx, wave, lane, *, BM, BN, NW
         dest_pe_safe = valid.select(dest_pe, fx.Int32(0))
         peer_base = fx.Int64(fx.ptr_load(
             lds_typed_ptr(fx.Int32(lds_peer_off) + dest_pe_safe * fx.Int32(8), T.i64, align=8)))
-        v8 = fx.Vector(lds_vec_load(lds_acc_base, (row * fx.Int32(BN) + col) * fx.Int32(4),
+        v8 = fx.Vector(lds_vec_load(lds_acc_base, (row * fx.Int32(PITCH) + col) * fx.Int32(4),
                                     fx.Vector.make_type(vec, fx.Float32), fx.Float32, align=16))
         pk = fx.Vector.from_elements([v8[i] * weight for i in range_constexpr(vec)],
                                      fx.Float32).to(fx.BFloat16)
@@ -164,7 +165,8 @@ def _scatter_bf16_rows_wide(lds_acc_base, n_block_idx, wave, lane, *, BM, BN, NW
 # fmt: off
 def p2p_scatter_epilog(lds_acc_base, accm, n_block_idx, wave, lane, *, N_OUT, BM, BN, npes, topk,
     log2_max_tok, mask_max_tok, recv_cap, comb_inp_nbytes, lds_packed_off, lds_weight_off,
-    lds_peer_off, scatter_vec, gpus_per_node, lds_rowptr_off=None, NW=8):
+    lds_peer_off, scatter_vec, gpus_per_node, lds_rowptr_off=None, NW=8, pitch=None,
+    drain=True):
 # fmt: on
     """CShuffle one GEMM2 tile into weighted BF16 rows and scatter them to peers.
 
@@ -175,11 +177,18 @@ def p2p_scatter_epilog(lds_acc_base, accm, n_block_idx, wave, lane, *, N_OUT, BM
 
     NW=8 (two n_blocks per CTA, see gemm2_compute_v2): each four-wave half
     shuffles through its own BM x BN slab and stores its own n_block.
+
+    ``pitch`` (f32 words per staged row, default BN; MEGAMOE_INTERNODE_EPI_PITCH):
+    BN + 4 moves each of the four 16-lane row groups of a ds_write_b32 onto its
+    own 16 banks (row pitch BN is a multiple of the bank count: 4-way conflict).
+    ``drain=False`` (MEGAMOE_INTERNODE_EPI_DRAIN): the payload stores are not
+    awaited per tile; the caller drains once before the counter that publishes them.
     """
     EP = BM  # one shuffle pass over the whole tile
     assert EP % 16 == 0
+    PITCH = BN if pitch is None else int(pitch)
     if NW == 8:
-        lds_acc_base = lds_acc_base + (wave // fx.Int32(4)) * fx.Int32(EP * BN * 4)
+        lds_acc_base = lds_acc_base + (wave // fx.Int32(4)) * fx.Int32(EP * PITCH * 4)
         wave = wave % fx.Int32(4)
     numAccN = (BN // 4) // 16
     wave_n = BN // 4
@@ -210,7 +219,7 @@ def p2p_scatter_epilog(lds_acc_base, accm, n_block_idx, wave, lane, *, N_OUT, BM
                 col = wave * fx.Int32(wave_n) + J * 16 + lane_mod_16
                 vec = fx.Vector(accm[ep_pass * (EP // 16) + i][J])
                 for v in range_constexpr(4):
-                    idx = (row_base + v) * BN + col
+                    idx = (row_base + v) * PITCH + col
                     lds_base_fptr[idx] = fx.Float32(vec[v])
 
         fx.barrier()
@@ -221,7 +230,7 @@ def p2p_scatter_epilog(lds_acc_base, accm, n_block_idx, wave, lane, *, N_OUT, BM
                 topk=topk, log2_max_tok=log2_max_tok, mask_max_tok=mask_max_tok,
                 recv_cap=recv_cap, token_nbytes=token_nbytes, lds_packed_off=lds_packed_off,
                 lds_weight_off=lds_weight_off, lds_peer_off=lds_peer_off,
-                gpus_per_node=gpus_per_node)
+                gpus_per_node=gpus_per_node, PITCH=PITCH)
             continue
 
         for row_iter in range_constexpr(EP // 4):
@@ -242,7 +251,7 @@ def p2p_scatter_epilog(lds_acc_base, accm, n_block_idx, wave, lane, *, N_OUT, BM
                 has_row = rp != fx.Int64(0)
                 active = lane < fx.Int32(BN // scatter_vec)
                 col = active.select(lane * fx.Int32(scatter_vec), fx.Int32(0))
-                idx0 = lrow * fx.Int32(BN) + col
+                idx0 = lrow * fx.Int32(PITCH) + col
                 v8 = fx.Vector(lds_vec_load(lds_acc_base, idx0 * fx.Int32(4),
                     fx.Vector.make_type(scatter_vec, fx.Float32), fx.Float32, align=16))
                 # SDMA rows are FP8 (1x32 blocks, E8M0 scales after the H bytes):
@@ -304,7 +313,7 @@ def p2p_scatter_epilog(lds_acc_base, accm, n_block_idx, wave, lane, *, N_OUT, BM
                 # Inactive lanes read safe LDS and issue a bounded OOB store.
                 active = lane < fx.Int32(BN // scatter_vec)
                 col = active.select(lane * fx.Int32(scatter_vec), fx.Int32(0))
-                idx0 = lrow * fx.Int32(BN) + col
+                idx0 = lrow * fx.Int32(PITCH) + col
                 v8 = fx.Vector(
                     lds_vec_load(
                         lds_acc_base,
@@ -361,7 +370,12 @@ def p2p_scatter_epilog(lds_acc_base, accm, n_block_idx, wave, lane, *, N_OUT, BM
     # Drain this unit's write-through payload before the CTA moves on; kernel1
     # publishes arrival once per kernel (see the end of k1_body), and
     # that publish relies on every CTA's stores having retired.
-    fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
+    # drain=False: k1_body drains once before each publishing counter instead
+    # (vmcnt retires in order on gfx9, so later loads still wait correctly).
+    if const_expr(drain):
+        fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
+    else:
+        fx.rocdl.s_waitcnt(lgkmcnt=0)
 
 
 # fmt: off
@@ -502,7 +516,18 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
         raise ValueError(f"stage2 kernel1 pairs n_blocks: model_dim/BN = {model_dim // BN} must be even")
     THREADS_K1 = 64 * WAVES
     NPAIR = 2  # n_blocks per CTA unit
-    compute_lds_bytes = max(NPAIR * GBM * BN * 4, aStages * GBM * KH_TILE_A)
+    # Epilogue switches (env "0"/"1"; unset = per-TPR default rule).
+    # EPI_PITCH: f32 staging row pitch BN + 4 (no 4-way LDS bank conflict, ASM#12).
+    # EPI_DRAIN: 1 = drain the scatter stores after every tile (old); 0 = once,
+    # before the counters that publish them (ASM#10). SDMA / token_ready keep 1:
+    # their per-unit counters and plan rely on the per-tile drain.
+    def _epi_switch(name, default):
+        v = os.environ.get("MEGAMOE_INTERNODE_" + name)
+        return default if v is None or v == "auto" else v != "0"
+    EPI_PITCH = _epi_switch("EPI_PITCH", False)
+    EPI_DRAIN = _epi_switch("EPI_DRAIN", True) or bool(sdma) or bool(token_ready)
+    EPI_P = BN + 4 if EPI_PITCH else BN
+    compute_lds_bytes = max(NPAIR * GBM * EPI_P * 4, aStages * GBM * KH_TILE_A)
     # A scales in LDS (one DMA per unit, past the A ring, inside the epilogue
     # slab): every K step reads them from LDS instead of a global load per wave.
     G2_AS_LDS = G2_PIPE and os.environ.get("MEGAMOE_INTERNODE_G2_AS_LDS", "1") != "0"
@@ -672,6 +697,8 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
         + ("s" if G2_AS_LDS else "")
         + ("n" if G2_W2_NT else "")
         + ("y" if G2_ASYNC else "")
+        + ("_ep4" if EPI_PITCH else "")
+        + ("" if EPI_DRAIN else "_edp")
         + "_xcc"
         + "_de_" + "_".join(str(v) for v in epoch_planes)
         # Symbols cannot contain '-'; encode negative strides with an m prefix.
@@ -909,7 +936,8 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                 log2_max_tok=log2_max_tok, mask_max_tok=mask_max_tok, recv_cap=recv_cap,
                 comb_inp_nbytes=comb_inp_nbytes, lds_packed_off=lds_packed_off,
                 lds_weight_off=lds_weight_off, lds_peer_off=lds_peer_off, scatter_vec=scatter_vec,
-                gpus_per_node=gpus_per_node, lds_rowptr_off=lds_rowptr_off if sdma else None)
+                gpus_per_node=gpus_per_node, lds_rowptr_off=lds_rowptr_off if sdma else None,
+                pitch=EPI_P, drain=EPI_DRAIN)
             # fmt: on
 
         if const_expr(grp_sync is not None):
@@ -1462,6 +1490,10 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
             # rank), so they can reduce and ship the remote plane while the
             # local half is still in GEMM2.
             if const_expr(not TRK):  # noqa: SIM102
+                if const_expr(not EPI_DRAIN):
+                    # Every wave's remote-half scatter retired before the count.
+                    fx.rocdl.s_waitcnt(vmcnt=0)
+                    fx.barrier()
                 if tx_i32 == fx.Int32(0):
                     rdone = fx.Int32(comm.atomic_add_agent(
                         arg_arrival_count + fx.Int64((claim_word + num_n_blocks_c + 1) * 4),
@@ -1566,6 +1598,8 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                         + fx.Int64(i32_local_rank) * fx.Int64(8),
                         i64_generation)
 
+        if const_expr(not EPI_DRAIN):
+            fx.rocdl.s_waitcnt(vmcnt=0)  # this wave's scatter stores, once (EPI_DRAIN=0)
         fx.barrier()
         if tx_i32 == fx.Int32(0):
             _count_and_publish(fx.Int32(n_workers))
