@@ -63,6 +63,9 @@ def gemm2_compute_pipe(
     as_lds_off=None,
     w2_nt=False,
     async_a=False,
+    a_look=0,
+    a_fold=False,
+    b_soff=False,
 ):
     """gemm2_compute_v2 with the K loop unrolled at compile time (K = INTER_MAX).
 
@@ -91,6 +94,16 @@ def gemm2_compute_pipe(
     tile; a K step waits with wait_asyncmark + barrier instead of a volatile
     LDS probe + lgkmcnt(0) (one LDS round trip less per step), and reads its
     A fragments before issuing the next DMA / W2 loads.
+    a_look: >0 runs the MFMAs A-fragment-major (16-row chunk, K half) and reads
+    each A fragment ``a_look`` fragments ahead of its MFMAs instead of all of
+    the step's fragments up front: a_look + 1 fragments (8 VGPRs each for fp8)
+    are live instead of BM/16 * 2. Every accumulator still sees its K halves in
+    the same order, so results are bitwise identical.
+    a_fold: A ds_read addresses as one per-lane VGPR per (K half, 64-byte half)
+    plus a constant slot/chunk offset that fits the ds_read offset field
+    (otherwise LLVM re-adds slot and column parts with a v_add per read).
+    b_soff: W2 loads take the wave-uniform row/K offset in soffset and share
+    one lane voffset VGPR.
     """
     assert a_dtype in ("fp8", "fp4") and BK == 256 and BM >= 32 and NW in (4, 8)
     assert aStages >= 2 and b_stages >= 2
@@ -226,42 +239,71 @@ def gemm2_compute_pipe(
         for _ in range_constexpr(kMChunks)
     ]
 
-    def read_a(kt):
-        slot = kt % aStages
-        for k in range_constexpr(kHalves):
-            col0 = lane_div_16 * fx.Int32(16) + fx.Int32(k * (128 if is_f8_a else 64))
-            for i in range_constexpr(kMChunks):
-                row_off = fx.Int32(slot * slot_bytes) + (
-                    lane_mod_16 + fx.Int32(i * 16)
-                ) * fx.Int32(KH_TILE_A)
-                lo = Vec(
-                    llvm.LoadOp(
-                        Vec.make_type(4, fx.Int32),
-                        _lds_ptr3(lds_base_i32, row_off + (col0 ^ a_mask)),
-                        alignment=16,
-                        **_scope_attrs(slot),
-                    ).result
+    A_KCOL = 128 if is_f8_a else 64  # A bytes per row and K half
+    A_NH = 2 if is_f8_a else 1  # 16-byte reads per fragment (64-byte halves)
+    if const_expr(a_fold):
+        # Per-lane part of each (K half, 64-byte half) read address, hoisted
+        # once; the slot and 16-row chunk offsets are added as constants.
+        a_rd_lane = [
+            [
+                lds_base_i32
+                + lane_mod_16 * fx.Int32(KH_TILE_A)
+                + (
+                    (lane_div_16 * fx.Int32(16) + fx.Int32(k * A_KCOL + h * 64))
+                    ^ a_mask
                 )
-                if const_expr(not is_f8_a):
-                    a_frags[i][k].store(lo)
-                else:
-                    hi = Vec(
-                        llvm.LoadOp(
-                            Vec.make_type(4, fx.Int32),
-                            _lds_ptr3(
-                                lds_base_i32, row_off + ((col0 + fx.Int32(64)) ^ a_mask)
-                            ),
-                            alignment=16,
-                            **_scope_attrs(slot),
-                        ).result
-                    )
-                    a_frags[i][k].store(
-                        Vec.from_elements(
-                            [lo[j] for j in range_constexpr(4)]
-                            + [hi[j] for j in range_constexpr(4)],
-                            fx.Int32,
-                        )
-                    )
+                for h in range_constexpr(A_NH)
+            ]
+            for k in range_constexpr(kHalves)
+        ]
+
+    def _a_rd_ptr(slot, i, k, h):
+        if const_expr(a_fold):
+            return _lds_ptr3(
+                a_rd_lane[k][h], fx.Int32(slot * slot_bytes + i * 16 * KH_TILE_A)
+            )
+        col0 = lane_div_16 * fx.Int32(16) + fx.Int32(k * A_KCOL)
+        row_off = fx.Int32(slot * slot_bytes) + (
+            lane_mod_16 + fx.Int32(i * 16)
+        ) * fx.Int32(KH_TILE_A)
+        return _lds_ptr3(lds_base_i32, row_off + ((col0 + fx.Int32(h * 64)) ^ a_mask))
+
+    def read_a_frag(kt, i, k):
+        slot = kt % aStages
+        parts = [
+            Vec(
+                llvm.LoadOp(
+                    Vec.make_type(4, fx.Int32),
+                    _a_rd_ptr(slot, i, k, h),
+                    alignment=16,
+                    **_scope_attrs(slot),
+                ).result
+            )
+            for h in range_constexpr(A_NH)
+        ]
+        if const_expr(A_NH == 1):
+            a_frags[i][k].store(parts[0])
+        else:
+            a_frags[i][k].store(
+                Vec.from_elements(
+                    [parts[0][j] for j in range_constexpr(4)]
+                    + [parts[1][j] for j in range_constexpr(4)],
+                    fx.Int32,
+                )
+            )
+
+    # A fragments in MFMA order for a_look (chunk-major, then K half).
+    a_groups = [(i, k) for i in range(kMChunks) for k in range(kHalves)]
+    A_LOOK = min(int(a_look), len(a_groups))
+
+    def read_a(kt):
+        if const_expr(A_LOOK > 0):
+            for g in range_constexpr(A_LOOK):
+                read_a_frag(kt, *a_groups[g])
+            return
+        for k in range_constexpr(kHalves):
+            for i in range_constexpr(kMChunks):
+                read_a_frag(kt, i, k)
 
     sc_copy_atom = fx.make_copy_atom(fx.rocdl.BufferCopy32b(), 32)
     asc_per_mb = fx.Int32(kScaleSubBlocks) * kAS_per_chunk_dw * 4
@@ -347,6 +389,9 @@ def gemm2_compute_pipe(
         )
         for mw in range_constexpr(nPairs)
     ]
+    if const_expr(b_soff):
+        bq_rsrc = _buffer_rsrc(fx.Int64(arg_bq), fx.Int64(0xFFFFFFFF))
+        b_lane_voff = lane * fx.Int32(16)
     frag_tmpl = fx.make_rmem_tensor(4, Int32)
     st_bq = [
         [
@@ -364,6 +409,36 @@ def gemm2_compute_pipe(
         for _ in range_constexpr(b_stages)
     ]
 
+    def _load_b(j, half, kt):
+        if const_expr(b_soff):
+            # Raw buffer load: the copy atom puts the whole offset in voffset
+            # (one VGPR per J and K-step pair, ~72 live at t1024); here the
+            # wave-uniform part goes to soffset and every W2 load shares one
+            # lane VGPR (the constant half offset folds into the imm field).
+            return Vec(
+                rocdl.raw_ptr_buffer_load(
+                    Vec.make_type(4, fx.Int32),
+                    bq_rsrc,
+                    (b_lane_voff + fx.Int32(half * 1024)).ir_value(),
+                    (
+                        (fx.Int32(bq_base16[j]) + fx.Int32(kt * kHalves * 64))
+                        * fx.Int32(16)
+                    ).ir_value(),
+                    aux=_ir.IntegerAttr.get(
+                        _ir.IntegerType.get_signless(32), 2 if w2_nt else 0
+                    ),
+                )
+            )
+        return Vec(
+            buf_copy_load(
+                bq_buffer,
+                bq_base16[j] + lane + fx.Int32(kt * kHalves * 64 + half * 64),
+                fx.Int32,
+                unit_elems=4,
+                cache_modifier=2 if w2_nt else 0,
+            )
+        )
+
     def issue_b(kt, w2=True, a_sc=not AS_LDS):
         s = kt % b_stages
         if const_expr(a_sc and not w2):
@@ -376,19 +451,7 @@ def gemm2_compute_pipe(
             return
         for j in range_constexpr(numAccN):
             for half in range_constexpr(kHalves):
-                st_bq[s][j][half].store(
-                    Vec(
-                        buf_copy_load(
-                            bq_buffer,
-                            bq_base16[j]
-                            + lane
-                            + fx.Int32(kt * kHalves * 64 + half * 64),
-                            fx.Int32,
-                            unit_elems=4,
-                            cache_modifier=2 if w2_nt else 0,
-                        )
-                    )
-                )
+                st_bq[s][j][half].store(_load_b(j, half, kt))
         for mw in range_constexpr(nPairs):
             fx.copy(
                 sc_copy_atom,
@@ -499,7 +562,29 @@ def gemm2_compute_pipe(
             sa = [Vec(st_sa[s][sub].load())[0] for sub in range_constexpr(kScaleSubBlocks)]
         sbw = [Vec(st_bs[s][mni].load())[0] for mni in range_constexpr(nPairs)]
         rocdl.s_setprio(1)
-        order = [(J, sub) for J in range(numAccN) for sub in range(kScaleSubBlocks)]
+        if const_expr(A_LOOK > 0):
+            # A-fragment-major: fragment g + A_LOOK is read before group g's
+            # MFMAs (sched_barrier keeps LLVM from hoisting every read up front).
+            for g in range_constexpr(len(a_groups)):
+                i, k = a_groups[g]
+                if const_expr(g + A_LOOK < len(a_groups)):
+                    read_a_frag(kt, *a_groups[g + A_LOOK])
+                    rocdl.sched_barrier(0)
+                for J in range_constexpr(numAccN):
+                    fx.gemm(
+                        mma_atoms[(2 * k + i % 2, 2 * k + J % 2)],
+                        c_frags[i][J],
+                        a_frags[i][k],
+                        st_bq[s][J][k],
+                        c_frags[i][J],
+                        scale_a=sa[i // 2],
+                        scale_b=sbw[J // 2],
+                    )
+        order = (
+            []
+            if A_LOOK > 0
+            else [(J, sub) for J in range(numAccN) for sub in range(kScaleSubBlocks)]
+        )
         for oi in range_constexpr(len(order)):
             J, sub = order[oi]
             mma_one_j(
