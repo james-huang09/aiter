@@ -2007,6 +2007,10 @@ def compile_stage2_node_combine(
     # L1S: Phase 3's completion counters only count; the s_waitcnt + barrier before them already
     # completed this CTA's stores, so they need no release (relaxed atomics).
     L1S = comm.UNCACHED_WINDOW
+    # RQ_DPP (MEGAMOE_INTERNODE_RQ_DPP): the node partial's 1x32 block max by two DPP
+    # quad steps and the E8M0 derived in every lane (_fp8_encode8_quad, bit-identical)
+    # instead of three dependent ds_bpermute round trips per unit (_fp8_encode8).
+    RQ_DPP = RAIL_FP8 and os.environ.get("MEGAMOE_INTERNODE_RQ_DPP", "0") != "0"
     _POLL64 = comm.load_i64_global_system_relaxed
     _POLL32 = comm.load_i32_global_system_relaxed
     kernel_name = (
@@ -2022,6 +2026,7 @@ def compile_stage2_node_combine(
         # Include rail CQ CCQE polling mode in the kernel name, which is the FlyDSL cache key.
         + ("_ccqe" if _rail_ccqe() else "")
         + ("_qr8" if RAIL_FP8 else "")
+        + ("_dq" if RQ_DPP else "")
         + f"_de{epoch_off}_" + "_".join(str(v) for v in parity_planes)
 
         # Layout offsets are part of the compiled-handle cache identity.
@@ -2445,7 +2450,11 @@ def compile_stage2_node_combine(
                       if const_expr(RAIL_FP8):
                           _vals = [fx.Float32(totals[i])
                                    for i in range_constexpr(VEC)]
-                          _w, _e8m0, _is_ldr = _fp8_encode8(_vals, lane, VEC=VEC)
+                          if const_expr(RQ_DPP):
+                              _w, _e8m0 = _fp8_encode8_quad(_vals)
+                              _is_ldr = (lane & fx.Int32(3)) == fx.Int32(0)
+                          else:
+                              _w, _e8m0, _is_ldr = _fp8_encode8(_vals, lane, VEC=VEC)
                           _abyte = (token_index * fx.Int32(ACC_ROW_BYTES) + col)
                           buffer_ops.buffer_store(
                               fx.Vector.from_elements(_w, fx.Int32),
