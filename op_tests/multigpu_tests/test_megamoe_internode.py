@@ -117,8 +117,9 @@ NETWORKS = {
         "fmoe_csv": "aiter/configs/model_configs/dsv41_fp4_tuned_fmoe.csv",
     },
     # MiniMax-M4 (hidden 7168, inter 5120, 384 routed experts, top-4), aligned with
-    # MegaMoEV2's M4 layout: SwiGLU-OAI (AITER ActivationType.Swiglu) clamped at 7,
-    # and BF16 combine rows, so node partials stay BF16 (comm_quant "none").  No
+    # MegaMoEV2's M4 layout: SwiGLU-OAI (AITER ActivationType.Swiglu) clamped at 7.
+    # The node partials cross the rail in FP8 (comm_quant "fp8", 1x32 E8M0): at
+    # TPR 1024 the BF16 return is ~300 us at rail line rate, the kernel's tail.  No
     # fused_moe table carries its shape (the DSv4 a8w4 table stands in): run the
     # small-op baseline with --allow-tune-miss.
     "m4": {
@@ -129,7 +130,7 @@ NETWORKS = {
         "activation": "swigluoai",
         "swiglu_limit": 7.0,
         "smallop_quant": "a8w4",
-        "comm_quant": "none",
+        "comm_quant": "fp8",
         "fused_quant": "a8w4",
         "fmoe_csv": "aiter/configs/model_configs/dsv4_fp8fp4_tuned_fmoe.csv",
     },

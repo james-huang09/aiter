@@ -21,6 +21,17 @@ from ..tensor_shim import buf_copy_load, ptr_buf_tensor
 from .gemm import mma_one_j, scale_mma_atoms, scale_view
 
 
+def a2_scale_lds_rounds(BM, INTER_MAX, NW):
+    """LDS DMA rounds (NW 1 KiB blocks each) for one unit's A scales: BM/32 chunks x INTER_MAX/256 x 256 B."""
+    nbytes = (BM // 32) * (INTER_MAX // 256) * 256
+    return -(-nbytes // (NW * 1024))
+
+
+def a2_scale_lds_bytes(BM, INTER_MAX, NW):
+    """LDS bytes the A-scale DMA of gemm2_compute_pipe(as_lds_off=...) writes."""
+    return a2_scale_lds_rounds(BM, INTER_MAX, NW) * NW * 1024
+
+
 @flyc.jit
 def gemm2_compute_pipe(
     lds_base_i32,
@@ -49,6 +60,9 @@ def gemm2_compute_pipe(
     ready_fn=None,
     tail_fn=None,
     done_fn=None,
+    as_lds_off=None,
+    w2_nt=False,
+    async_a=False,
 ):
     """gemm2_compute_v2 with the K loop unrolled at compile time (K = INTER_MAX).
 
@@ -67,6 +81,16 @@ def gemm2_compute_pipe(
     tail_fn: called a few K steps before the end (after that step's loads);
     done_fn: called after the closing vmcnt(0), before the closing barrier.
     The caller uses them to fetch the next ticket during this unit.
+    as_lds_off: byte offset of an LDS region (a2_scale_lds_bytes) that takes the
+    unit's A scales in one LDS DMA with the A prologue; each K step then reads
+    its scale words from LDS instead of a global load per wave and step. The
+    region must lie past the A ring and may overlap the epilogue's slab.
+    w2_nt: stream W2 non-temporally (SLC): for units whose expert has one
+    m-block, its W2 slice is read once and should not evict reused h1 rows.
+    async_a: A (and A-scale) LDS DMA as async copies, one asyncmark group per K
+    tile; a K step waits with wait_asyncmark + barrier instead of a volatile
+    LDS probe + lgkmcnt(0) (one LDS round trip less per step), and reads its
+    A fragments before issuing the next DMA / W2 loads.
     """
     assert a_dtype in ("fp8", "fp4") and BK == 256 and BM >= 32 and NW in (4, 8)
     assert aStages >= 2 and b_stages >= 2
@@ -116,6 +140,9 @@ def gemm2_compute_pipe(
     lane_div_16 = lane // 16
     lane_mod_16 = lane % 16
     mma_atoms = scale_mma_atoms(a_dtype)
+    AS_LDS = as_lds_off is not None
+    # Scope aStages: the A-scale region (as_lds_off), disjoint from every A slot.
+    n_scopes = aStages + (1 if AS_LDS else 0)
 
     _dom = '#llvm.alias_scope_domain<id = distinct[0]<>, description = "gmm2_lds">'
     _sc = _ir.ArrayAttr(
@@ -123,18 +150,18 @@ def gemm2_compute_pipe(
             "["
             + ", ".join(
                 f"#llvm.alias_scope<id = distinct[{i + 1}]<>, domain = {_dom}>"
-                for i in range(aStages)
+                for i in range(n_scopes)
             )
             + "]"
         )
     )
-    _scopes = [_sc[i] for i in range(aStages)]
+    _scopes = [_sc[i] for i in range(n_scopes)]
 
     def _scope_attrs(idx):
         return {
             "alias_scopes": _ir.ArrayAttr.get([_scopes[idx]]),
             "noalias_scopes": _ir.ArrayAttr.get(
-                [_scopes[j] for j in range(aStages) if j != idx]
+                [_scopes[j] for j in range(n_scopes) if j != idx]
             ),
         }
 
@@ -142,6 +169,27 @@ def gemm2_compute_pipe(
         return (
             lds_swizzle_mask_f8(row, KH_TILE_A) if is_f8_a else _lds_swizzle_mask(row)
         )
+
+    def _lds_dma(rsrc, lds_ptr, voff, soff, scope):
+        # 16 B per lane. Raw ops: the LDS-DMA copy atoms take no alias scope
+        # (sync) / cache policy; the scope keeps LLVM from waiting on every DMA
+        # in flight before an LDS read of another slot.
+        if const_expr(async_a):
+            # Async: completion only through asyncmark / wait_asyncmark.
+            rocdl.raw_ptr_buffer_load_async_lds(
+                rsrc,
+                lds_ptr,
+                fx.Int32(16).ir_value(),
+                fx.Int32(voff).ir_value(),
+                fx.Int32(soff).ir_value(),
+                fx.Int32(0).ir_value(),
+                aux=_ir.IntegerAttr.get(_ir.IntegerType.get_signless(32), 0),
+            )
+        else:
+            rocdl.raw_ptr_buffer_load_lds(
+                rsrc, lds_ptr, fx.Int32(16), voff, soff, fx.Int32(0), fx.Int32(0),
+                **_scope_attrs(scope),
+            )
 
     # A: one buffer descriptor per unit; one LDS DMA moves 64 lanes x 16 B.
     a_rsrc = _buffer_rsrc(
@@ -163,15 +211,12 @@ def gemm2_compute_pipe(
             lds_off = fx.Int32(slot * slot_bytes) + (
                 wave_a * fx.Int32(rows_per_wave) + fx.Int32(g * rows_per_call)
             ) * fx.Int32(KH_TILE_A)
-            rocdl.raw_ptr_buffer_load_lds(
+            _lds_dma(
                 a_rsrc,
                 _lds_ptr3(lds_base_i32, lds_off),
-                fx.Int32(16),
                 a_voff[g],
                 fx.Int32(kt * KH_TILE_A),
-                fx.Int32(0),
-                fx.Int32(0),
-                **_scope_attrs(slot),
+                slot,
             )
 
     a_mask = _swz(lane_mod_16)
@@ -236,6 +281,52 @@ def gemm2_compute_pipe(
         )
     sc_frag_tmpl = ascale_views[0][0, 0, 0, None]
 
+    if const_expr(AS_LDS):
+        # The unit's A scales (kScaleSubBlocks 32-row chunks x every K chunk,
+        # contiguous in memory) go to LDS in whole rounds of NW 1 KiB blocks;
+        # bytes past the real extent read as zero (buffer bounds).
+        as_rounds = a2_scale_lds_rounds(BM, INTER_MAX, NW)
+        as_rsrc = _buffer_rsrc(
+            fx.Int64(arg_ascale)
+            + fx.Int64(scale_chunk0 * kAS_per_chunk_dw) * fx.Int64(4),
+            fx.Int64(kScaleSubBlocks) * fx.Int64(kAS_per_chunk_dw) * fx.Int64(4),
+        )
+        as_sub_bytes = kAS_per_chunk_dw * fx.Int32(4)
+
+        def issue_a_scales():
+            for r in range_constexpr(as_rounds):
+                blk_off = (fx.Int32(r * NW) + wave) * fx.Int32(1024)
+                # Raw LDS DMA with an alias scope: fx.copy's LDS-DMA atom has no
+                # scope, and without one LLVM waits for every outstanding A DMA
+                # before the first scale read (same reason as issue_a).
+                _lds_dma(
+                    as_rsrc,
+                    _lds_ptr3(lds_base_i32, fx.Int32(as_lds_off) + blk_off),
+                    blk_off + lane * fx.Int32(16),
+                    fx.Int32(0),
+                    aStages,
+                )
+
+        def read_a_scales(kt):
+            out = []
+            for sub in range_constexpr(kScaleSubBlocks):
+                off = (
+                    fx.Int32(as_lds_off)
+                    + (fx.Int32(kt * 64) + lane) * fx.Int32(4)
+                    + fx.Int32(sub) * as_sub_bytes
+                )
+                out.append(
+                    Vec(
+                        llvm.LoadOp(
+                            Vec.make_type(1, fx.Int32),
+                            _lds_ptr3(lds_base_i32, off),
+                            alignment=4,
+                            **_scope_attrs(aStages),
+                        ).result
+                    )[0]
+                )
+            return out
+
     # B: the per-lane offset in 16-byte units is base + lane (lane_div_16*16 + lane_mod_16).
     bq_buffer = ptr_buf_tensor(arg_bq, fx.Int32, unit_elems=4)
     bq_base16 = [
@@ -273,7 +364,7 @@ def gemm2_compute_pipe(
         for _ in range_constexpr(b_stages)
     ]
 
-    def issue_b(kt, w2=True, a_sc=True):
+    def issue_b(kt, w2=True, a_sc=not AS_LDS):
         s = kt % b_stages
         if const_expr(a_sc and not w2):
             for sub in range_constexpr(kScaleSubBlocks):
@@ -294,7 +385,7 @@ def gemm2_compute_pipe(
                             + fx.Int32(kt * kHalves * 64 + half * 64),
                             fx.Int32,
                             unit_elems=4,
-                            cache_modifier=0,
+                            cache_modifier=2 if w2_nt else 0,
                         )
                     )
                 )
@@ -324,12 +415,23 @@ def gemm2_compute_pipe(
     def emit_a(kt):
         if const_expr(kt < K_TILES):
             issue_a(kt)
+            if const_expr(async_a):
+                rocdl.asyncmark()  # one group per K tile (A(0)'s holds the A scales)
 
     def emit_b(kt):
         if const_expr(kt < K_TILES):
             issue_b(kt)
 
+    def emit_a_scales():
+        # Before A(0): vmcnt retires in order, so the step-0 wait for A(0)
+        # also covers this wave's scale DMA, and the step-0 barrier publishes
+        # every wave's.
+        if const_expr(AS_LDS):
+            issue_a_scales()
+            rocdl.sched_barrier(0)
+
     if const_expr(ready_fn is None):
+        emit_a_scales()
         for kt in range_constexpr(A_AHEAD):
             emit_a(kt)
         for kt in range_constexpr(b_stages - 1):
@@ -341,40 +443,60 @@ def gemm2_compute_pipe(
         rocdl.sched_barrier(0)
         post_ready = ready_fn()
         rocdl.sched_barrier(0)
+        emit_a_scales()
         for kt in range_constexpr(A_AHEAD):
             emit_a(kt)
-        for kt in range_constexpr(min(b_stages - 1, K_TILES)):
-            issue_b(kt, w2=False)
+        if const_expr(not AS_LDS):
+            for kt in range_constexpr(min(b_stages - 1, K_TILES)):
+                issue_b(kt, w2=False)
         if const_expr(post_ready is not None):
             post_ready()
     TAIL_KT = max(0, K_TILES - 3)
     for kt in range_constexpr(K_TILES):
-        # A scoped volatile probe of slot kt makes LLVM wait exactly for this
-        # wave's DMA into that slot (the compiler reorders the B loads, so a
-        # hand-counted vmcnt is not reliable). lgkmcnt(0) also retires every
-        # read of the slot refilled below; the barrier publishes A(kt).
-        llvm.LoadOp(
-            T.i32,
-            _lds_ptr3(lds_base_i32, fx.Int32((kt % aStages) * slot_bytes)),
-            alignment=4,
-            volatile_=True,
-            **_scope_attrs(kt % aStages),
-        )
-        fx.rocdl.s_waitcnt(lgkmcnt=0)
-        rocdl.s_barrier()
-        rocdl.sched_barrier(0)
+        s = kt % b_stages
+        if const_expr(async_a):
+            # A(0..min(K, kt+A_AHEAD)-1) are issued; all but the groups after
+            # A(kt) must be done. The slot refilled below was read in step
+            # kt-1, whose MFMAs already consumed those reads; the barrier
+            # orders them (every wave) before the refill and publishes A(kt).
+            rocdl.wait_asyncmark(min(K_TILES - 1, kt + A_AHEAD - 1) - kt)
+            rocdl.s_barrier()
+            rocdl.sched_barrier(0)
+            # A fragments first: their LDS latency overlaps the VMEM issue below.
+            if const_expr(AS_LDS):
+                sa = read_a_scales(kt)
+            read_a(kt)
+            rocdl.sched_barrier(0)
+        else:
+            # A scoped volatile probe of slot kt makes LLVM wait exactly for this
+            # wave's DMA into that slot (the compiler reorders the B loads, so a
+            # hand-counted vmcnt is not reliable). lgkmcnt(0) also retires every
+            # read of the slot refilled below; the barrier publishes A(kt).
+            llvm.LoadOp(
+                T.i32,
+                _lds_ptr3(lds_base_i32, fx.Int32((kt % aStages) * slot_bytes)),
+                alignment=4,
+                volatile_=True,
+                **_scope_attrs(kt % aStages),
+            )
+            fx.rocdl.s_waitcnt(lgkmcnt=0)
+            rocdl.s_barrier()
+            rocdl.sched_barrier(0)
         emit_a(kt + A_AHEAD)
         # Keep the A DMA ahead of this step's B loads: vmcnt retires in issue
         # order, and LLVM put the DMA last, so waiting for A(kt) also waited for
-        # B(kt+1) and the 4th B stage bought no lookahead (t128 ISA).
+        # B(kt+1) and the 4th B stage bought no lookahead (dbg_t128.s 21547).
         rocdl.sched_barrier(0)
         emit_b(kt + b_stages - 1)
         if const_expr(tail_fn is not None and kt == TAIL_KT):
             tail_fn()
         rocdl.sched_barrier(0)
-        read_a(kt)
-        s = kt % b_stages
-        sa = [Vec(st_sa[s][sub].load())[0] for sub in range_constexpr(kScaleSubBlocks)]
+        if const_expr(not async_a):
+            if const_expr(AS_LDS):
+                sa = read_a_scales(kt)
+            read_a(kt)
+        if const_expr(not AS_LDS):
+            sa = [Vec(st_sa[s][sub].load())[0] for sub in range_constexpr(kScaleSubBlocks)]
         sbw = [Vec(st_bs[s][mni].load())[0] for mni in range_constexpr(nPairs)]
         rocdl.s_setprio(1)
         order = [(J, sub) for J in range(numAccN) for sub in range(kScaleSubBlocks)]

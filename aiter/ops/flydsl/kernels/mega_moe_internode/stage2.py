@@ -62,7 +62,7 @@ from .buffer_addressing import (
 from .communication import RailGda
 from .communication import ccqe_enabled as _rail_ccqe
 from .gemm import gemm2_compute_v2, issue_a_load_lds_dt, kStages
-from .gemm2_pipe import gemm2_compute_pipe
+from .gemm2_pipe import a2_scale_lds_bytes, gemm2_compute_pipe
 from .layout import MAX_FUSED_MODEL_DIM
 from .mega_moe_internode_config import GEMM2_BNS
 
@@ -503,6 +503,20 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
     THREADS_K1 = 64 * WAVES
     NPAIR = 2  # n_blocks per CTA unit
     compute_lds_bytes = max(NPAIR * GBM * BN * 4, aStages * GBM * KH_TILE_A)
+    # A scales in LDS (one DMA per unit, past the A ring, inside the epilogue
+    # slab): every K step reads them from LDS instead of a global load per wave.
+    G2_AS_LDS = G2_PIPE and os.environ.get("MEGAMOE_INTERNODE_G2_AS_LDS", "1") != "0"
+    g2_as_off = aStages * GBM * KH_TILE_A
+    if G2_AS_LDS:
+        compute_lds_bytes = max(
+            compute_lds_bytes, g2_as_off + a2_scale_lds_bytes(GBM, inter_dim, WAVES))
+    # W2 non-temporal when an expert's rows (per Stage1 plane with remote-first)
+    # mostly fit one GEMM2 m-block: its W2 slice is then read once.
+    _w2_nt = os.environ.get("MEGAMOE_INTERNODE_G2_W2_NT", "auto")
+    _rows_unit = max_tok * topk / max(1, experts) / (2 if remote_first else 1)
+    G2_W2_NT = G2_PIPE and (_w2_nt == "1" or (_w2_nt == "auto" and 1.5 * _rows_unit <= int(gemm2_bm)))
+    # A LDS DMA as async copies + asyncmark waits (no volatile LDS probe per K step).
+    G2_ASYNC = G2_PIPE and os.environ.get("MEGAMOE_INTERNODE_G2_ASYNC", "1") != "0"
     lds_packed_off = compute_lds_bytes
     lds_weight_off = lds_packed_off + GBM * 4
     lds_peer_off = lds_weight_off + GBM * 4
@@ -655,6 +669,9 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
         + (f"_sd{SD_CT}r{SD_ROWS}p{SD_PUT_B >> 10}" if sdma else "")
         + ("_trpub" if TRK else "")
         + (f"_g2p{G2_BSTAGES}a{aStages}" if G2_PIPE else "")
+        + ("s" if G2_AS_LDS else "")
+        + ("n" if G2_W2_NT else "")
+        + ("y" if G2_ASYNC else "")
         + "_xcc"
         + "_de_" + "_".join(str(v) for v in epoch_planes)
         # Symbols cannot contain '-'; encode negative strides with an m prefix.
@@ -878,7 +895,9 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                     arg_bq, arg_bscale, arg_eids, arg_aq, i32_max_m_blocks, unit_bx, lane, wave, i32_inter,
                     i32_hidden, BM=GBM, BN=BN, BK=BK, INTER_MAX=inter_dim, aStages=aStages,
                     explicit_a_row=a_row, eids_stride=GS, NW=WAVES, a_dtype=a_dtype, b_stages=G2_BSTAGES,
-                    ready_fn=ready_fn, tail_fn=tail_fn, done_fn=done_fn)
+                    ready_fn=ready_fn, tail_fn=tail_fn, done_fn=done_fn,
+                    as_lds_off=g2_as_off if G2_AS_LDS else None, w2_nt=G2_W2_NT,
+                    async_a=G2_ASYNC)
             else:
                 accm_vecs, _m_row, n_block_idx, _n_out_rt = gemm2_compute_v2(lds_base_i32, arg_ascale, arg_bq,
                     arg_bscale, arg_eids, arg_aq, i32_max_m_blocks, unit_bx, lane, wave, i32_inter, i32_hidden,
