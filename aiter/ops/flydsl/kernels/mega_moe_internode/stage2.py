@@ -634,6 +634,9 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
     #     its barrier. Each wave checks the group itself (no CTA barrier).
     #   G2_STEAL=S: a CTA whose n-block-pair column has no m-block left takes
     #     m-blocks from the next S columns (the last phase only on remote-first).
+    # All three default off at every TPR: M4 EP16 A/B (TPR 64..1024) within
+    # noise. ktrace: G2_FAST cuts the per-CTA group wait 5-7x but the unit time
+    # stays (the K loop waits for the same W2 bytes; GEMM2 is fetch-bound).
     _g2_new_ok = G2_EARLY and not sdma and not TRK
 
     def _g2_env(name, auto):
