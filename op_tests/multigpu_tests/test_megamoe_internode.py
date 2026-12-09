@@ -182,6 +182,13 @@ def parse_args(argv=None):
         help=f"route fixtures, comma separated: {', '.join(FIXTURES)}",
     )
     p.add_argument(
+        "--input-rows",
+        type=int,
+        default=0,
+        help="tokens per rank per call when below the TPR (operator built for the TPR, "
+        "e.g. --tpr-list 128 --input-rows 96); 0: the full TPR",
+    )
+    p.add_argument(
         "--route-file",
         default="",
         help="file fixture: DIR:KEY:CHUNK (routes dumped from a serving run)",
@@ -652,6 +659,9 @@ ROUTE_PATTERNS = (
 # (directory, key such as "s3_l45", chunk index); each rank reads
 # <dir>/<key>_rank<r>.pt and takes rows [chunk*tokens, (chunk+1)*tokens).
 ROUTE_FILE = None
+# --input-rows: tokens each rank feeds per call (< the operator's max_tok_per_rank,
+# e.g. TPR 96 on an mtpr-128 operator); None = the full TPR.
+INPUT_ROWS = None
 
 
 def _balanced_perm(d, key, experts, ep_size):
@@ -805,7 +815,11 @@ def shared_inputs(shape, rank, device, *, route_pattern, seed, prepared_weights)
         topk_ids,
         prepared_weights,
         local_mask,
-        input_rows=route_meta["input_rows"] if route_meta is not None else None,
+        input_rows=(
+            route_meta["input_rows"]
+            if route_meta is not None
+            else (min(INPUT_ROWS, shape.tokens) if INPUT_ROWS else None)
+        ),
         route_metadata=route_meta,
     )
 
@@ -1651,7 +1665,8 @@ class Runner:
         import torch
         import torch.distributed as dist
 
-        global ROUTE_FILE
+        global ROUTE_FILE, INPUT_ROWS
+        INPUT_ROWS = args.input_rows or None
 
         self.torch, self.dist, self.args, self.net = torch, dist, args, net
         if args.route_file:
