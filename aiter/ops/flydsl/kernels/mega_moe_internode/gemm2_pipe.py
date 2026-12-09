@@ -63,6 +63,7 @@ def gemm2_compute_pipe(
     as_lds_off=None,
     w2_nt=False,
     async_a=False,
+    e_val=None,
 ):
     """gemm2_compute_v2 with the K loop unrolled at compile time (K = INTER_MAX).
 
@@ -134,7 +135,9 @@ def gemm2_compute_pipe(
     n_block_idx = bx_i32 - m_block_idx * num_n_blocks
     eids_ptr = global_typed_ptr(arg_eids, T.i32)
     e_idx = m_block_idx if eids_stride == 1 else m_block_idx * fx.Int32(eids_stride)
-    e = rocdl.readfirstlane(T.i32, eids_ptr[e_idx])
+    # e_val: the unit's expert id, already loaded by the caller (with its
+    # other unit-start loads), instead of a load here.
+    e = rocdl.readfirstlane(T.i32, eids_ptr[e_idx]) if e_val is None else e_val
     m_row = m_block_idx * BM
     a_row = m_row if explicit_a_row is None else fx.Int32(explicit_a_row)
     lane_div_16 = lane // 16
