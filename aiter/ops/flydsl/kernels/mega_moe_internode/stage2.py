@@ -2353,7 +2353,8 @@ def compile_stage2_node_combine(
                       _group_ready_off + fx.Int64(destination_peer_index * GROUP_PEER_BYTES)
                       + fx.Int64(bx) * fx.Int64(8),
                       return_generation + fx.Int64(_povf), aggregate=True)
-                  fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
+                  # Publish the posted QP state to the ringing CTA (another XCD).
+                  comm.fence_system_release()
                   if lane == fx.Int32(0):
                       comm.atomic_add_agent(
                           arg_scratch
@@ -2580,6 +2581,7 @@ def compile_stage2_node_combine(
                                   _pv = fx.Int32(comm.load_i32_global_system_relaxed(_pw))
                                   while _pv < fx.Int32(1):
                                       _pv = fx.Int32(comm.load_i32_global_system_relaxed(_pw))
+                              comm.fence_system_acquire()  # the owner's QP state, as the owner's reap does
                               _rail.flush_async(dev_comm, _qp, fx.Int32(plane))
                           if _prei == fx.Int32(0):
                               _rail.put(dev_comm, _qp, fx.Int32(plane),
