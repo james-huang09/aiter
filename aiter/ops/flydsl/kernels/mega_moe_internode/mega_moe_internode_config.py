@@ -519,7 +519,8 @@ def select_gemm2_tail(
     the tail loop resolves units without the PAD_SKIP tile tags; an explicit
     table/env 1 there raises.
     """
-    if int(gemm2_bn) != 128 or sdma:
+    # BM128 has no G2_PIPE, hence no G2_EARLY, and the tail loop needs G2_EARLY.
+    if int(gemm2_bn) != 128 or sdma or int(gemm2_bm) >= 128:
         return False, "unsupported"
     if pad_skip:
         if (int((tuned or {}).get("gemm2_tail", 0)) > 0
