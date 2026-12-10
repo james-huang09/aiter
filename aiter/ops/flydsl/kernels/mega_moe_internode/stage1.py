@@ -1753,12 +1753,13 @@ def _compile_stage1(
                     expert_count, pe + fx.Int32(EO), vec_width=1, dtype=T.i32
                 )
                 if const_expr(PAD_HOIST):
-                    # count == 0: h_head may be stale; the value is selected away
-                    # below and an out-of-range buffer offset reads 0.
+                    # count == 0: h_head may be stale (expert without tiles);
+                    # read row 0 instead, the value is selected away below.
                     h_fallback = buffer_ops.buffer_load(
                         buffer_ops.create_buffer_resource_from_addr(
                             local_addr("tile_row_input")),
-                        h_head * fx.Int32(BM), vec_width=1, dtype=T.i32,
+                        (count > fx.Int32(0)).select(h_head, fx.Int32(0)) * fx.Int32(BM),
+                        vec_width=1, dtype=T.i32,
                     )
                 alloc_tiles = _alloc_tiles_for(count)
                 first_pad_tile = count // fx.Int32(BM)
@@ -1781,7 +1782,11 @@ def _compile_stage1(
                         tile_map_res, map_index, vec_width=1, dtype=T.i32
                     )
                     if const_expr(PAD_HOIST):
-                        fallback_input = h_fallback
+                        # Select on physical too (a tile index, always >= 0): a
+                        # select on count alone is hoisted out of the loop and
+                        # waits for h_fallback before physical is issued.
+                        fallback_input = ((count > fx.Int32(0)) & (physical >= fx.Int32(0))).select(
+                            h_fallback, fx.Int32(0))
                     else:
                         head_physical = buffer_ops.buffer_load(
                             tile_map_res, map_row0, vec_width=1, dtype=T.i32
@@ -1791,9 +1796,10 @@ def _compile_stage1(
                         )
                     # static_g0: a zero-row expert has no first row. Point padding at source row 0;
                     # its source is invalid, so the computed result is never consumed.
-                    fallback_input = (count > fx.Int32(0)).select(
-                        fallback_input, fx.Int32(0)
-                    )
+                    if const_expr(not PAD_HOIST):
+                        fallback_input = (count > fx.Int32(0)).select(
+                            fallback_input, fx.Int32(0)
+                        )
                     row_start = (pad_tile == first_pad_tile).select(
                         count % fx.Int32(BM), fx.Int32(0)
                     )
