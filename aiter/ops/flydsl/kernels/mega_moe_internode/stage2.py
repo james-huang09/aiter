@@ -517,6 +517,14 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
     G2_W2_NT = G2_PIPE and (_w2_nt == "1" or (_w2_nt == "auto" and 1.5 * _rows_unit <= int(gemm2_bm)))
     # A LDS DMA as async copies + asyncmark waits (no volatile LDS probe per K step).
     G2_ASYNC = G2_PIPE and os.environ.get("MEGAMOE_INTERNODE_G2_ASYNC", "1") != "0"
+    # GEMM2 K loop: A fragments read G2_ALOOK fragments ahead of their MFMAs
+    # (0: all of a step's fragments up front), A read addresses folded into the
+    # ds_read offset, and the W2 register stage count.
+    G2_ALOOK = int(os.environ.get("MEGAMOE_INTERNODE_G2_ALOOK", "0")) if G2_PIPE else 0
+    G2_AFOLD = G2_PIPE and os.environ.get("MEGAMOE_INTERNODE_G2_AFOLD", "0") != "0"
+    G2_BSTAGES = int(os.environ.get("MEGAMOE_INTERNODE_G2_BSTAGES", str(G2_BSTAGES)))
+    # W2 loads: wave-uniform offset in soffset, one shared lane voffset VGPR.
+    G2_BSOFF = G2_PIPE and os.environ.get("MEGAMOE_INTERNODE_G2_BSOFF", "0") != "0"
     lds_packed_off = compute_lds_bytes
     lds_weight_off = lds_packed_off + GBM * 4
     lds_peer_off = lds_weight_off + GBM * 4
@@ -710,6 +718,9 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
         + ("_gh" if G2_HEAD else "")
         + ("_gf" if G2_FAST else "")
         + (f"_gt{G2_STEAL}" if G2_STEAL else "")
+        + (f"l{G2_ALOOK}" if G2_ALOOK else "")
+        + ("f" if G2_AFOLD else "")
+        + ("o" if G2_BSOFF else "")
         + "_xcc"
         + "_de_" + "_".join(str(v) for v in epoch_planes)
         # Symbols cannot contain '-'; encode negative strides with an m prefix.
@@ -992,7 +1003,8 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                     explicit_a_row=a_row, eids_stride=GS, NW=WAVES, a_dtype=a_dtype, b_stages=G2_BSTAGES,
                     ready_fn=ready_fn, tail_fn=tail_fn, done_fn=done_fn,
                     as_lds_off=g2_as_off if G2_AS_LDS else None, w2_nt=G2_W2_NT,
-                    async_a=G2_ASYNC, e_val=e_val)
+                    async_a=G2_ASYNC, e_val=e_val, a_look=G2_ALOOK, a_fold=G2_AFOLD,
+                    b_soff=G2_BSOFF)
                 if const_expr(mid_fn is not None):
                     mid_fn()
             else:
