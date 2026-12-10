@@ -398,6 +398,100 @@ def _gda_flush(dev_comm):
     return cco.DevComm(dev_comm).gda(0), dict(_PBF)
 
 
+def _window_add_op():
+    try:
+        from mori.cco.device.ops import SignalOp
+    except ImportError:
+        return None
+    return getattr(SignalOp, "WINDOW_ADD", None)
+
+
+# Atomic rail flags (MORI PR 1199, ``SignalOp.WINDOW_ADD``): a ready / credit
+# word on a physical rail peer is raised by an RDMA fetch-add riding the same
+# QP right behind the data it publishes (or alone, on a zero-byte put, when it
+# guards no data) instead of an inline RDMA WRITE of the absolute value.  RC
+# executes a QP's requests in order and the responder's atomic is a PCIe
+# read-modify-write of GPU memory, which cannot pass the posted data writes
+# before it even with relaxed ordering on the window MRs; a flag WRITE can (see
+# MORI-CCO-GUIDE "WindowSignalSet ... don't use relaxed ordering").  Every flag
+# word keeps one writer, which adds (new absolute value - previous absolute
+# value), so the word holds exactly the value the WRITE stored and the
+# receivers' ``>=`` polls are unchanged.  Chosen once per process, on the host
+# at import: older MORI has no WINDOW_ADD and keeps the WRITE flags, and
+# ``MORI_EP_DISABLE_RDMA_ATOMICS`` (read as MORI reads it; every rank must
+# agree, as for MORI-EP) selects the WRITE flags for NICs whose RDMA atomics
+# into GPU memory fail.  The WRITE flags need in-order NIC writes, so they
+# refuse ``MORI_IB_ENABLE_RELAXED_ORDERING=1`` (check_flag_ordering).
+# Virtual (same-host LSA) peers always keep the WRITE path.
+def _rdma_atomics_disabled():
+    """MORI_EP_DISABLE_RDMA_ATOMICS as MORI reads it (dispatch_combine_v2
+    hip_backend): set, and not 0/false/off/no."""
+    import os
+
+    value = os.environ.get("MORI_EP_DISABLE_RDMA_ATOMICS", "")
+    return value.lower() not in ("", "0", "false", "off", "no")
+
+
+def _relaxed_ordering_enabled():
+    """MORI_IB_ENABLE_RELAXED_ORDERING as MORI's rdma.cpp reads it: exactly 1."""
+    import os
+
+    try:
+        return int(os.environ.get("MORI_IB_ENABLE_RELAXED_ORDERING", "")) == 1
+    except ValueError:
+        return False
+
+
+_WINDOW_ADD = _window_add_op()
+ATOMIC_FLAGS = (
+    _WINDOW_ADD is not None and _DOORBELL is not None and not _rdma_atomics_disabled()
+)
+
+
+def check_flag_ordering():
+    """Mirror of MORI-EP's check: MORI_EP_DISABLE_RDMA_ATOMICS (WRITE flags)
+    with relaxed-ordering window MRs is refused."""
+    if _rdma_atomics_disabled() and _relaxed_ordering_enabled():
+        raise ValueError(
+            "MegaMoEInternode: MORI_EP_DISABLE_RDMA_ATOMICS with "
+            "MORI_IB_ENABLE_RELAXED_ORDERING=1 (the rail ready/credit flags are then "
+            "RDMA WRITEs, and with relaxed ordering a WRITE flag may become visible "
+            "before its data)"
+        )
+
+
+def plane_flag_delta(value):
+    """Increment of a parity-plane flag word whose single writer stores the
+    absolute ``value`` (= generation - lag, >= 0) every generation: the word
+    of plane ``value & 1`` held ``value - 2`` (or its initial 0)."""
+    v = fx.Int64(value)
+    return (v < fx.Int64(2)).select(v, fx.Int64(2))
+
+
+def store_i64_global_agent_relaxed(addr_i64, value):
+    """Agent-scope monotonic i64 store (bookkeeping a later launch reloads with
+    :func:`load_i64_global_agent_relaxed`, possibly on another XCD)."""
+    _llvm_d.StoreOp(
+        fx.Int64(value).ir_value(),
+        _to_ptr_global(addr_i64),
+        alignment=8,
+        ordering=_llvm_d.AtomicOrdering.monotonic,
+        syncscope=fx.rocdl.SyncScope.AgentOneAs,
+    )
+
+
+@flyc.jit
+def shadow_flag_delta(shadow_addr, value, lane):
+    """Increment for a flag word whose single writer may skip generations (its
+    index depends on the launch's token count): ``shadow_addr`` holds the
+    absolute value last added into the word (zero with the word).  Returns
+    ``value - shadow`` and records ``value``."""
+    old = fx.Int64(load_i64_global_agent_relaxed(shadow_addr))
+    if lane == fx.Int32(0):
+        store_i64_global_agent_relaxed(shadow_addr, value)
+    return fx.Int64(value) - old
+
+
 @flyc.jit
 def _virtual_put(
     dev_comm: fx.Int64,
@@ -535,6 +629,11 @@ class RailGda:
         ):
             raise ValueError("virtual GDA needs a rank and matching physical LSA width")
 
+    @property
+    def atomic(self):
+        """Flags ride WINDOW_ADD (see ATOMIC_FLAGS): physical rail peers only."""
+        return ATOMIC_FLAGS and self.peer_stride == 1
+
     def _context(self, ctx):
         return ctx if self.context_base == 0 else ctx + fx.Int32(self.context_base)
 
@@ -558,12 +657,22 @@ class RailGda:
         nbytes,
         *,
         aggregate=True,
+        signal=None,
     ):
         """Post a window-to-window RDMA write to ``peer``.
 
         ``aggregate=True`` leaves the doorbell unrung: the transfer is only
-        released by a later flush on the same ctx.
+        released by a later flush on the same ctx.  ``signal=(win, off,
+        delta)`` (atomic flags only) adds ``delta`` to the peer's 8-byte word
+        at ``off`` in ``win`` after the data, on the same QP.
         """
+        sig = {}
+        if signal is not None:
+            if not self.atomic:
+                raise ValueError("signal needs atomic rail flags (MORI WINDOW_ADD, physical rail)")
+            sig_win, sig_off, sig_val = signal
+            sig = dict(signal_op=_WINDOW_ADD, signal_win=sig_win,
+                       signal_off=fx.Int64(sig_off), signal_val=fx.Int64(sig_val))
         if self.peer_stride != 1:
             _virtual_put(
                 dev_comm,
@@ -591,7 +700,14 @@ class RailGda:
             team=_GDA,
             ctx=self._context(ctx),
             **kw,
+            **sig,
         )
+
+    def add_flag(self, dev_comm, ctx, peer, win, off, delta, *, aggregate=True):
+        """Atomic flag with no data to follow: a zero-byte put carrying the
+        WINDOW_ADD (a CALLER_ORDERED handle has no signal())."""
+        self.put(dev_comm, ctx, peer, win, off, win, off, fx.Int64(0),
+                 aggregate=aggregate, signal=(win, off, delta))
 
     def put_value(
         self, dev_comm, ctx, peer, dst_win, dst_off, value, *, aggregate=True

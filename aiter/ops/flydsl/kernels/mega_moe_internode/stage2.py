@@ -412,11 +412,15 @@ def tr_layout(max_tok: int, topk: int) -> dict:
     """
     plane = 2 * int(max_tok) * int(topk) * 8
     out, off = {}, 0
-    for name, nbytes in (("cnt", max_tok * 4), ("q", max_tok * 8), ("tail", 4), ("head", 4),
-                         ("scan", 4), ("state", max_tok * 4),
-                         ("posted", 32), ("rung", 32), ("req", 64),
-                         ("bdone", (max_tok // 4 + 1) * 4),
-                         ("issued", (max_tok // 4 + 1) * 4), ("prog", 64)):
+    words = (("cnt", max_tok * 4), ("q", max_tok * 8), ("tail", 4), ("head", 4),
+             ("scan", 4), ("state", max_tok * 4),
+             ("posted", 32), ("rung", 32), ("req", 64),
+             ("bdone", (max_tok // 4 + 1) * 4),
+             ("issued", (max_tok // 4 + 1) * 4), ("prog", 64))
+    if comm.ATOMIC_FLAGS:
+        # Atomic rail flags: the last value added into each batch ready word.
+        words += (("rshadow", (max_tok // 4 + 1) * 8),)
+    for name, nbytes in words:
         off = (off + 127) // 128 * 128
         out[name] = off
         off += nbytes
@@ -1839,9 +1843,12 @@ def stage2_scratch_layout(source_nodes, max_tokens, chunk_tokens, num_qp=8):
     final = sdma_epoch + 1
     chunk = _ceil_div(final + 1, 64) * 64
     p3 = chunk + nodes * chunks
+    # Atomic rail flags: the last absolute value added into each
+    # return_group_ready word, i64 per (parity, peer, chunk).
+    shadow = _ceil_div(p3 + chunks, 64) * 64
     return {"wqe": 0, "req": req, "sdma_epoch": sdma_epoch,
-            "final": final, "chunk": chunk, "p3": p3,
-            "words": _ceil_div(p3 + chunks, 64) * 64}
+            "final": final, "chunk": chunk, "p3": p3, "shadow": shadow,
+            "words": _ceil_div(shadow + 4 * (nodes - 1) * chunks, 64) * 64}
 
 
 def _ceil_div(a, b):
@@ -2029,6 +2036,12 @@ def compile_stage2_node_combine(
         raise NotImplementedError("receive overflow propagation needs fixed-order return readiness")
     _rail = RailGda(gda_context_base, peer_stride=gda_peer_stride, peer_lane=gda_peer_lane,
                     rank=rank, physical_width=gda_physical_width)
+    # Atomic rail flags (communication.ATOMIC_FLAGS): return_consumed credits
+    # are parity-plane words written once per generation (plane_flag_delta);
+    # return_group_ready words exist only for this launch's chunks, so their
+    # writer adds the difference to the value recorded in a shadow word
+    # (shadow_flag_delta), and the add rides the chunk's data PUT.
+    ATOMIC = _rail.atomic
     lsa_peer_base = int(lsa_peer_base)
     if lsa_peer_base < 0 or lsa_peer_base % int(gpus_per_node):
         raise ValueError("LSA peer base must align to a logical GPU node")
@@ -2136,6 +2149,8 @@ def compile_stage2_node_combine(
     S_WQE, S_REQ, S_FINAL, S_CHUNK, S_P3 = (
         scratch[k] for k in ("wqe", "req", "final", "chunk", "p3"))
     S_SDMA_EPOCH = scratch["sdma_epoch"]
+    S_SHADOW = scratch["shadow"]
+    SH_CHUNKS = _ceil_div(MAX_TOKENS, CHUNK)
 
     node = int(rank) // int(gpus_per_node)
     REMOTE_NODES = tuple(n for n in range(NODES) if n != node)
@@ -2244,6 +2259,7 @@ def compile_stage2_node_combine(
         + ("_recv_status_poster" if RECV_STATUS else "")
         + (f"_ctx{gda_context_base}" if gda_context_base else "")
         + (f"_n{NODES}_r{rank}" if NODES != 2 else "")
+        + ("_wadd" if ATOMIC else "")
     )
     # Token-ready rail (fused remote-first only, see tr_layout): the remote
     # plane goes out in completion order, CHUNK tokens a batch, each batch
@@ -2346,6 +2362,13 @@ def compile_stage2_node_combine(
         consumed_win, _consumed_off = _s2_window(arena_win, arena_ptr, "return_consumed",
                                                  consumed_off, parity_planes[6], _par)
 
+        def _ready_add(peer_index, ck, value):
+            # Atomic flags: the add for return_group_ready word (plane _par, peer, ck).
+            shadow = (arg_scratch + fx.Int64(S_SHADOW * 4)
+                      + ((_par * fx.Int64(NODES - 1) + fx.Int64(peer_index))
+                         * fx.Int64(SH_CHUNKS) + fx.Int64(ck)) * fx.Int64(8))
+            return comm.shadow_flag_delta(shadow, value, lane)
+
         # This rank's Stage1 writes node_dest_slot_mask with local buffer_store
         # (stage1.py:891/:1487). kernel2 follows on the same rank and stream, with no
         # cross-GPU ordering dependency, so cache-bypassing system loads are unnecessary.
@@ -2440,9 +2463,15 @@ def compile_stage2_node_combine(
                     if wave == fx.Int32(_peer_index % WAVES):
                         _peer_node = REMOTE_NODES[_peer_index]
                         _destination_index = node - int(node > _peer_node)
-                        _rail.put_value(dev_comm, fx.Int32(0), fx.Int32(_peer_node),
-                                        _cr_win, _cr_off + fx.Int64(_destination_index * 8),
-                                        generation - fx.Int64(1), aggregate=True)
+                        if const_expr(ATOMIC):
+                            _rail.add_flag(dev_comm, fx.Int32(0), fx.Int32(_peer_node),
+                                           _cr_win, _cr_off + fx.Int64(_destination_index * 8),
+                                           comm.plane_flag_delta(generation - fx.Int64(1)),
+                                           aggregate=True)
+                        else:
+                            _rail.put_value(dev_comm, fx.Int32(0), fx.Int32(_peer_node),
+                                            _cr_win, _cr_off + fx.Int64(_destination_index * 8),
+                                            generation - fx.Int64(1), aggregate=True)
                 gpu.barrier()
                 if const_expr(WRING):  # noqa: SIM102 (preserve staged DSL guards)
                     # Credits posted (see WRING): ctx-0 chunk workers may ring now.
@@ -2534,22 +2563,41 @@ def compile_stage2_node_combine(
                   _povf = fx.Int32(0)
                   if const_expr(RECV_STATUS):
                       _povf = _node_recv_overflow()
-                  _rail.put(dev_comm, bx, fx.Int32(plane),
-                      rx_win,
-                      _rx_off
-                      + fx.Int64(destination_peer_index * RX_PEER_BYTES)
-                      + fx.Int64(_pfirst) * fx.Int64(RECORD_BYTES),
-                      accumulator_win,
-                      _accumulator_off
-                      + fx.Int64(plane * MAX_TOKENS) * fx.Int64(RECORD_BYTES)
-                      + fx.Int64(_pfirst) * fx.Int64(RECORD_BYTES),
-                      fx.Int64(_ptok) * fx.Int64(RECORD_BYTES),
-                      aggregate=True)
-                  _rail.put_value(
-                      dev_comm, bx, fx.Int32(plane), group_ready_win,
-                      _group_ready_off + fx.Int64(destination_peer_index * GROUP_PEER_BYTES)
-                      + fx.Int64(bx) * fx.Int64(8),
-                      return_generation + fx.Int64(_povf), aggregate=True)
+                  if const_expr(ATOMIC):
+                      _rail.put(dev_comm, bx, fx.Int32(plane),
+                          rx_win,
+                          _rx_off
+                          + fx.Int64(destination_peer_index * RX_PEER_BYTES)
+                          + fx.Int64(_pfirst) * fx.Int64(RECORD_BYTES),
+                          accumulator_win,
+                          _accumulator_off
+                          + fx.Int64(plane * MAX_TOKENS) * fx.Int64(RECORD_BYTES)
+                          + fx.Int64(_pfirst) * fx.Int64(RECORD_BYTES),
+                          fx.Int64(_ptok) * fx.Int64(RECORD_BYTES),
+                          aggregate=True,
+                          signal=(group_ready_win,
+                                  _group_ready_off
+                                  + fx.Int64(destination_peer_index * GROUP_PEER_BYTES)
+                                  + fx.Int64(bx) * fx.Int64(8),
+                                  _ready_add(peer_index, bx,
+                                             return_generation + fx.Int64(_povf))))
+                  else:
+                      _rail.put(dev_comm, bx, fx.Int32(plane),
+                          rx_win,
+                          _rx_off
+                          + fx.Int64(destination_peer_index * RX_PEER_BYTES)
+                          + fx.Int64(_pfirst) * fx.Int64(RECORD_BYTES),
+                          accumulator_win,
+                          _accumulator_off
+                          + fx.Int64(plane * MAX_TOKENS) * fx.Int64(RECORD_BYTES)
+                          + fx.Int64(_pfirst) * fx.Int64(RECORD_BYTES),
+                          fx.Int64(_ptok) * fx.Int64(RECORD_BYTES),
+                          aggregate=True)
+                      _rail.put_value(
+                          dev_comm, bx, fx.Int32(plane), group_ready_win,
+                          _group_ready_off + fx.Int64(destination_peer_index * GROUP_PEER_BYTES)
+                          + fx.Int64(bx) * fx.Int64(8),
+                          return_generation + fx.Int64(_povf), aggregate=True)
                   # Publish the posted QP state to the ringing CTA (another XCD).
                   comm.fence_system_release()
                   if lane == fx.Int32(0):
@@ -2609,6 +2657,31 @@ def compile_stage2_node_combine(
                       comm.fence_system_acquire()  # the owner's QP state, as the owner's reap does
                       _rail.flush_async(dev_comm, _qp, fx.Int32(plane))
                   if _prei == fx.Int32(0):
+                    if const_expr(ATOMIC):
+                      # The chunk's ready add rides its PUT (WRING or not): no
+                      # WRING ready WQE and no QP-owner ready loop.
+                      _wovf = fx.Int32(0)
+                      if const_expr(RECV_STATUS):
+                          _wovf = _node_recv_overflow()
+                      _rail.put(dev_comm, _qp, fx.Int32(plane),
+                          rx_win,
+                          _rx_off
+                          + fx.Int64(destination_peer_index * RX_PEER_BYTES)
+                          + fx.Int64(ck_first) * fx.Int64(RECORD_BYTES),
+                          accumulator_win,
+                          _accumulator_off
+                          + fx.Int64(plane * MAX_TOKENS)
+                          * fx.Int64(RECORD_BYTES)
+                          + fx.Int64(ck_first) * fx.Int64(RECORD_BYTES),
+                          fx.Int64(ck_tok) * fx.Int64(RECORD_BYTES),
+                          aggregate=True,
+                          signal=(group_ready_win,
+                                  _group_ready_off
+                                  + fx.Int64(destination_peer_index * GROUP_PEER_BYTES)
+                                  + fx.Int64(ck) * fx.Int64(8),
+                                  _ready_add(peer_index, ck,
+                                             return_generation + fx.Int64(_wovf))))
+                    else:
                       _rail.put(dev_comm, _qp, fx.Int32(plane),
                           rx_win,
                           _rx_off
@@ -2630,14 +2703,15 @@ def compile_stage2_node_combine(
                       # (CALLER_ORDERED contract), except CRDEF's credits
                       # on ctx 0, which CTA0 stamps as posted.
                       if _wring & (_prei == fx.Int32(0)):
-                          _ovf = fx.Int32(0)
-                          if const_expr(RECV_STATUS):
-                              _ovf = _node_recv_overflow()
-                          _rail.put_value(
-                              dev_comm, _qp, fx.Int32(plane), group_ready_win,
-                              _group_ready_off + fx.Int64(destination_peer_index * GROUP_PEER_BYTES)
-                              + fx.Int64(ck) * fx.Int64(8),
-                              return_generation + fx.Int64(_ovf), aggregate=True)
+                          if const_expr(not ATOMIC):
+                              _ovf = fx.Int32(0)
+                              if const_expr(RECV_STATUS):
+                                  _ovf = _node_recv_overflow()
+                              _rail.put_value(
+                                  dev_comm, _qp, fx.Int32(plane), group_ready_win,
+                                  _group_ready_off + fx.Int64(destination_peer_index * GROUP_PEER_BYTES)
+                                  + fx.Int64(ck) * fx.Int64(8),
+                                  return_generation + fx.Int64(_ovf), aggregate=True)
                           if const_expr(CRDEF):  # noqa: SIM102 (preserve staged DSL guards)
                               if (_qp == fx.Int32(0)) & (lane == fx.Int32(0)):
                                   ktrace.range_push("wait:s2 crdef stamp", fx.Int32(plane * 64) + ck)
@@ -2950,11 +3024,15 @@ def compile_stage2_node_combine(
               ktrace.range_push("S2 combine ring", fx.Int32(plane * 64) + bx)
               comm.fence_system_acquire()
               node_overflow = fx.Int32(0)
-              if const_expr(RECV_STATUS):
+              if const_expr(RECV_STATUS and not ATOMIC):
                   node_overflow = _node_recv_overflow()
               # WRING: the chunk workers posted the ready values and rang; this
               # flush only returns a request covering the QP for Phase 2.
-              for chunk in range(_wring.select(total_chunks, bx), total_chunks,
+              # Atomic flags: every chunk's PUT carried its ready add.
+              _ow0 = _wring.select(total_chunks, bx)
+              if const_expr(ATOMIC):
+                  _ow0 = total_chunks
+              for chunk in range(_ow0, total_chunks,
                                  fx.Int32(NUM_QP)):
                   _rail.put_value(
                       dev_comm, bx, fx.Int32(plane), group_ready_win,
@@ -3202,9 +3280,14 @@ def compile_stage2_node_combine(
                     if wave == fx.Int32(_peer_index):
                         _peer_node = REMOTE_NODES[_peer_index]
                         _destination_index = node - int(node > _peer_node)
-                        _rail.put_value(dev_comm, fx.Int32(0), fx.Int32(_peer_node),
-                                        consumed_win, _consumed_off + fx.Int64(_destination_index * 8),
-                                        generation, aggregate=True)
+                        if const_expr(ATOMIC):
+                            _rail.add_flag(dev_comm, fx.Int32(0), fx.Int32(_peer_node),
+                                           consumed_win, _consumed_off + fx.Int64(_destination_index * 8),
+                                           comm.plane_flag_delta(generation), aggregate=True)
+                        else:
+                            _rail.put_value(dev_comm, fx.Int32(0), fx.Int32(_peer_node),
+                                            consumed_win, _consumed_off + fx.Int64(_destination_index * 8),
+                                            generation, aggregate=True)
                         _cr_req = _rail.flush_async(dev_comm, fx.Int32(0), fx.Int32(_peer_node))
                         if const_expr(not CREDIT_ASYNC):  # noqa: SIM102 (preserve staged DSL guards)
                             ktrace.range_push("wait:s2 peer credit", fx.Int32(_peer_index))
@@ -3225,9 +3308,14 @@ def compile_stage2_node_combine(
                 for _peer_index in range_constexpr(NODES - 1):
                     _peer_node = REMOTE_NODES[_peer_index]
                     _destination_index = node - int(node > _peer_node)
-                    _rail.put_value(dev_comm, fx.Int32(0), fx.Int32(_peer_node),
-                                    consumed_win, _consumed_off + fx.Int64(_destination_index * 8),
-                                    generation, aggregate=True)
+                    if const_expr(ATOMIC):
+                        _rail.add_flag(dev_comm, fx.Int32(0), fx.Int32(_peer_node),
+                                       consumed_win, _consumed_off + fx.Int64(_destination_index * 8),
+                                       comm.plane_flag_delta(generation), aggregate=True)
+                    else:
+                        _rail.put_value(dev_comm, fx.Int32(0), fx.Int32(_peer_node),
+                                        consumed_win, _consumed_off + fx.Int64(_destination_index * 8),
+                                        generation, aggregate=True)
                     _rail.flush_async(dev_comm, fx.Int32(0), fx.Int32(_peer_node))
             ktrace.range_pop()
 
@@ -3424,14 +3512,26 @@ def compile_stage2_node_combine(
                   acc_o + fx.Int64(remote_plane * MAX_TOKENS) * rb + fx.Int64(pos0) * rb,
                   fx.Int64(nt) * rb, aggregate=True)
         ridx_w, ridx = _s2_window(arena_win, arena_ptr, "rail_idx", RIDX_OFF, RIDX_PLANE, par)
-        _rail.put(dev_comm, qp, fx.Int32(remote_node), ridx_w,
-                  ridx + fx.Int64(MAX_TOKENS * 4) + fx.Int64(pos0) * fx.Int64(4),
-                  ridx_w, ridx + fx.Int64(pos0) * fx.Int64(4),
-                  fx.Int64(nt) * fx.Int64(4), aggregate=True)
         gr_w, gr_o = _s2_window(arena_win, arena_ptr, "return_group_ready", group_ready_off,
                                 parity_planes[5], par)
-        _rail.put_value(dev_comm, qp, fx.Int32(remote_node), gr_w,
-                        gr_o + fx.Int64(b) * fx.Int64(8), gen, aggregate=True)
+        if const_expr(ATOMIC):
+            # The batch's ready add rides its ids PUT; batch counts vary, so a
+            # shadow word in this parity's token-ready words tracks its value.
+            _sl = fx.Int32(gpu.thread_id("x")) % fx.Int32(64)
+            _sh = _tr_words(arena_ptr, par) + fx.Int64(TRL2["rshadow"]) + fx.Int64(b) * fx.Int64(8)
+            _rail.put(dev_comm, qp, fx.Int32(remote_node), ridx_w,
+                      ridx + fx.Int64(MAX_TOKENS * 4) + fx.Int64(pos0) * fx.Int64(4),
+                      ridx_w, ridx + fx.Int64(pos0) * fx.Int64(4),
+                      fx.Int64(nt) * fx.Int64(4), aggregate=True,
+                      signal=(gr_w, gr_o + fx.Int64(b) * fx.Int64(8),
+                              comm.shadow_flag_delta(_sh, gen, _sl)))
+        else:
+            _rail.put(dev_comm, qp, fx.Int32(remote_node), ridx_w,
+                      ridx + fx.Int64(MAX_TOKENS * 4) + fx.Int64(pos0) * fx.Int64(4),
+                      ridx_w, ridx + fx.Int64(pos0) * fx.Int64(4),
+                      fx.Int64(nt) * fx.Int64(4), aggregate=True)
+            _rail.put_value(dev_comm, qp, fx.Int32(remote_node), gr_w,
+                            gr_o + fx.Int64(b) * fx.Int64(8), gen, aggregate=True)
         fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
 
     @flyc.jit

@@ -39,6 +39,7 @@ from aiter.utility.fp4_utils import e8m0_shuffle
 from ..mega_moe.quant import BLOCK as _QUANT_BLOCK
 from ..mega_moe.quant import per_1x32_mx_quant
 from ..mega_moe_gfx1250.arena import _CCO_VMM_GRANULARITY, _cco_alloc_bytes
+from . import communication as _rail_comm
 from .cco_buffers import CcoBufferPlan, CcoBufferSet
 from .layout import (
     MAX_FUSED_MODEL_DIM,
@@ -336,6 +337,7 @@ class MegaMoEInternode:
             max_recv_routes_per_rank=max_recv_routes_per_rank,
             situ_beta=situ_beta, situ_linear_beta=situ_linear_beta,
         )
+        _rail_comm.check_flag_ordering()
         if not dist.is_available() or not dist.is_initialized():
             raise RuntimeError("torch.distributed must be initialized before MegaMoEInternode")
         if dist.get_world_size() != int(world_size) or dist.get_rank() != int(rank):

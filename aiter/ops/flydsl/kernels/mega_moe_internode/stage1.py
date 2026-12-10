@@ -226,6 +226,11 @@ def _compile_stage1(
             physical_width=gda_physical_width,
         )
     )
+    # Atomic rail flags (communication.ATOMIC_FLAGS): remote_chunk_ready and
+    # remote_chunk_credit are raised by WINDOW_ADD.  Both are parity-plane words
+    # written once per generation by one poster, so each add is
+    # plane_flag_delta(generation).
+    ATOMIC = _rail.atomic
     if HIDDEN < 1024 or HIDDEN % 512:
         raise ValueError("Stage-1 hidden must be >= 1024 and divisible by 512")
     if HIDDEN > 8192:
@@ -469,6 +474,8 @@ def _compile_stage1(
     # host) at one CTA per CU, so all role CTAs become resident; Stage2 already
     # uses block ids.
     assert ENTRY_SLOTS == worker_blocks
+    if ATOMIC and layout.num_qp < RAIL_QPS:
+        raise ValueError("atomic rail flags: QP post_qp's ready word is word post_qp")
     DCH_CT = MAX_TOKENS // DCH  # tokens per chunk
     DCH_QT = DCH_CT // RAIL_QPS  # tokens per (chunk, QP)
     # PAD_SKIP (unsplit, G > 1): the sealer tags every tile_src_of_dst entry j
@@ -526,6 +533,7 @@ def _compile_stage1(
         + ("_recv_status" if BOUNDED_RECV else "")
         # Compile rail CQ polling in CCQE mode.
         + ("_ccqe" if _rail_ccqe() else "")
+        + ("_wadd" if ATOMIC else "")
     )
 
     # The body is a device function so the single fused kernel can inline it
@@ -770,7 +778,10 @@ def _compile_stage1(
                         left = ntokens - r0
                         left = (left > fx.Int32(0)).select(left, fx.Int32(0))
                         nr = (left < fx.Int32(DCH_QT)).select(left, fx.Int32(DCH_QT))
-                        if nr > fx.Int32(0):
+                        if const_expr(ATOMIC):
+                            # The piece's PUT (zero bytes when empty) carries chunk c's
+                            # ready add and rings itself: no ready WQE and no per-chunk
+                            # flush; one flush after the last piece gives the request.
                             _rail.put(
                                 dev_comm,
                                 post_qp,
@@ -782,19 +793,45 @@ def _compile_stage1(
                                 src_base + fx.Int64(r0 * fx.Int32(REC_BYTES)),
                                 fx.Int64(nr * fx.Int32(REC_BYTES)),
                                 aggregate=False,
+                                signal=(
+                                    window_handle("remote_chunk_ready"),
+                                    peer_window_off("remote_chunk_ready", remote_node)
+                                    + fx.Int64(fx.Int32(c * layout.num_qp) + post_qp)
+                                    * fx.Int64(8),
+                                    comm.plane_flag_delta(generation),
+                                ),
                             )
-                        _rail.put_value(
-                            dev_comm,
-                            post_qp,
-                            fx.Int32(remote_node),
-                            window_handle("remote_chunk_ready"),
-                            peer_window_off("remote_chunk_ready", remote_node)
-                            + fx.Int64(fx.Int32(c * layout.num_qp) + post_qp) * fx.Int64(8),
-                            generation,
-                            aggregate=True,
-                        )
-                        request = _rail.flush_async(dev_comm, post_qp, fx.Int32(remote_node))
-                        ktrace.mark("S1 post chunk", fx.Int32(c * RAIL_QPS) + post_qp)
+                            if const_expr(c == DCH - 1):
+                                request = _rail.flush_async(
+                                    dev_comm, post_qp, fx.Int32(remote_node)
+                                )
+                            ktrace.mark("S1 post chunk", fx.Int32(c * RAIL_QPS) + post_qp)
+                        else:
+                            if nr > fx.Int32(0):
+                                _rail.put(
+                                    dev_comm,
+                                    post_qp,
+                                    fx.Int32(remote_node),
+                                    window_handle("remote_dispatch_rx"),
+                                    peer_window_off("remote_dispatch_rx", remote_node)
+                                    + fx.Int64(r0 * fx.Int32(REC_BYTES)),
+                                    window_handle("dispatch_staging"),
+                                    src_base + fx.Int64(r0 * fx.Int32(REC_BYTES)),
+                                    fx.Int64(nr * fx.Int32(REC_BYTES)),
+                                    aggregate=False,
+                                )
+                            _rail.put_value(
+                                dev_comm,
+                                post_qp,
+                                fx.Int32(remote_node),
+                                window_handle("remote_chunk_ready"),
+                                peer_window_off("remote_chunk_ready", remote_node)
+                                + fx.Int64(fx.Int32(c * layout.num_qp) + post_qp) * fx.Int64(8),
+                                generation,
+                                aggregate=True,
+                            )
+                            request = _rail.flush_async(dev_comm, post_qp, fx.Int32(remote_node))
+                            ktrace.mark("S1 post chunk", fx.Int32(c * RAIL_QPS) + post_qp)
                 else:
                     rows = fx.Int32((MAX_TOKENS + RAIL_QPS - 1) // RAIL_QPS)
                     r0 = post_qp * rows
@@ -802,7 +839,43 @@ def _compile_stage1(
                     left = (left > fx.Int32(0)).select(left, fx.Int32(0))
                     nr = (left < rows).select(left, rows)
                     ktrace.mark("S1 post p0", post_qp)
-                    if nr > fx.Int32(0):
+                    if const_expr(ATOMIC):
+                        # The data PUT (zero bytes when this QP has no rows) carries
+                        # ready word post_qp's add; the other words of this QP
+                        # (k >= 1) follow as zero-byte adds.
+                        _rail.put(
+                            dev_comm,
+                            post_qp,
+                            fx.Int32(remote_node),
+                            window_handle("remote_dispatch_rx"),
+                            peer_window_off("remote_dispatch_rx", remote_node)
+                            + fx.Int64(r0 * fx.Int32(REC_BYTES)),
+                            window_handle("dispatch_staging"),
+                            src_base + fx.Int64(r0 * fx.Int32(REC_BYTES)),
+                            fx.Int64(nr * fx.Int32(REC_BYTES)),
+                            aggregate=False,
+                            signal=(
+                                window_handle("remote_chunk_ready"),
+                                peer_window_off("remote_chunk_ready", remote_node)
+                                + fx.Int64(post_qp) * fx.Int64(8),
+                                comm.plane_flag_delta(generation),
+                            ),
+                        )
+                        for k in range_constexpr(1, (layout.num_qp + RAIL_QPS - 1) // RAIL_QPS):
+                            w = post_qp + fx.Int32(k * RAIL_QPS)
+                            if w < fx.Int32(layout.num_qp):
+                                _rail.add_flag(
+                                    dev_comm,
+                                    post_qp,
+                                    fx.Int32(remote_node),
+                                    window_handle("remote_chunk_ready"),
+                                    peer_window_off("remote_chunk_ready", remote_node)
+                                    + fx.Int64(w) * fx.Int64(8),
+                                    comm.plane_flag_delta(generation),
+                                    aggregate=True,
+                                )
+                    if const_expr(not ATOMIC):
+                      if nr > fx.Int32(0):
                         _rail.put(
                             dev_comm,
                             post_qp,
@@ -822,7 +895,9 @@ def _compile_stage1(
                     # put_value body per k (testing post_qp == w % RAIL_QPS for every w
                     # inlined num_qp bodies, ~3k instructions at TPR128, of which
                     # only num_qp/RAIL_QPS run).
-                    for k in range_constexpr((layout.num_qp + RAIL_QPS - 1) // RAIL_QPS):
+                    for k in range_constexpr(
+                        0 if ATOMIC else (layout.num_qp + RAIL_QPS - 1) // RAIL_QPS
+                    ):
                         w = post_qp + fx.Int32(k * RAIL_QPS)
                         if w < fx.Int32(layout.num_qp):
                             _rail.put_value(
@@ -2486,15 +2561,26 @@ def _compile_stage1(
                     ) + fx.Int64(consume_index) * fx.Int64(8)
                     if qp_poster:
                         ktrace.range_push("S1 credit post", fx.Int32(remote_node * layout.num_qp) + qp)
-                        _rail.put_value(
-                            dev_comm,
-                            qp,
-                            fx.Int32(remote_node),
-                            window_handle("remote_chunk_credit"),
-                            credit_byte,
-                            generation,
-                            aggregate=True,
-                        )
+                        if const_expr(ATOMIC):
+                            _rail.add_flag(
+                                dev_comm,
+                                qp,
+                                fx.Int32(remote_node),
+                                window_handle("remote_chunk_credit"),
+                                credit_byte,
+                                comm.plane_flag_delta(generation),
+                                aggregate=True,
+                            )
+                        else:
+                            _rail.put_value(
+                                dev_comm,
+                                qp,
+                                fx.Int32(remote_node),
+                                window_handle("remote_chunk_credit"),
+                                credit_byte,
+                                generation,
+                                aggregate=True,
+                            )
                         # Ring per chunk so the peer sees each credit as soon as it is
                         # earned; nothing here needs our own completion, so reap only
                         # the last request (one QP completes in order).
