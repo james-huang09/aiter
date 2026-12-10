@@ -533,7 +533,8 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
     # EPI_1BAR (k2): skip the scatter epilogue's first-pass barrier after
     # gemm2_compute_pipe, which already ends with waitcnt(0) + s_barrier
     # (the ISA had s_barrier; s_waitcnt lgkmcnt(0); s_barrier per unit).
-    EPI_1BAR = _epi_switch("EPI_1BAR", False)
+    # Default on: A/B k2_1210b flat at every TPR, one barrier fewer per unit.
+    EPI_1BAR = _epi_switch("EPI_1BAR", True)
     # CLR_RLX: the last arriver clears its num_n_blocks+1..2 claim words after one
     # system release fence with relaxed system stores (a release store is that
     # fence + a relaxed store; the trailing fence still orders the clears before
