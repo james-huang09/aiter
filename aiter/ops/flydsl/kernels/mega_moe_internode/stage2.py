@@ -167,7 +167,7 @@ def _scatter_bf16_rows_wide(lds_acc_base, n_block_idx, wave, lane, *, BM, BN, NW
 def p2p_scatter_epilog(lds_acc_base, accm, n_block_idx, wave, lane, *, N_OUT, BM, BN, npes, topk,
     log2_max_tok, mask_max_tok, recv_cap, comb_inp_nbytes, lds_packed_off, lds_weight_off,
     lds_peer_off, scatter_vec, gpus_per_node, lds_rowptr_off=None, NW=8, pitch=None,
-    drain=True, synced=False):
+    drain=True, synced=False, n_split=False):
 # fmt: on
     """CShuffle one GEMM2 tile into weighted BF16 rows and scatter them to peers.
 
@@ -184,15 +184,18 @@ def p2p_scatter_epilog(lds_acc_base, accm, n_block_idx, wave, lane, *, N_OUT, BM
     own 16 banks (row pitch BN is a multiple of the bank count: 4-way conflict).
     ``drain=False`` (MEGAMOE_INTERNODE_EPI_DRAIN): the payload stores are not
     awaited per tile; the caller drains once before the counter that publishes them.
+    ``n_split`` (G2_TAIL half unit, see gemm2_compute_pipe): the eight waves hold
+    16 columns each of one n_block; they stage one BM x BN slab and all eight
+    scatter it (wide path), same values and destinations as the paired tile.
     """
     EP = BM  # one shuffle pass over the whole tile
     assert EP % 16 == 0
     PITCH = BN if pitch is None else int(pitch)
-    if NW == 8:
+    if NW == 8 and not n_split:
         lds_acc_base = lds_acc_base + (wave // fx.Int32(4)) * fx.Int32(EP * PITCH * 4)
         wave = wave % fx.Int32(4)
-    numAccN = (BN // 4) // 16
-    wave_n = BN // 4
+    wave_n = BN // 8 if n_split else BN // 4
+    numAccN = wave_n // 16
     lane_div_16 = lane // 16
     lane_mod_16 = lane % 16
     lds_base_fptr = lds_typed_ptr(lds_acc_base, T.f32)
@@ -210,6 +213,8 @@ def p2p_scatter_epilog(lds_acc_base, accm, n_block_idx, wave, lane, *, N_OUT, BM
     wide = (lds_rowptr_off is None
             and os.environ.get("MEGAMOE_INTERNODE_WIDE_SCATTER", "1") != "0"
             and 64 % _tpr == 0 and EP % (4 * (64 // _tpr)) == 0)
+    if n_split and not (wide and EP % (8 * (64 // _tpr)) == 0):
+        raise ValueError("n_split epilogue needs the wide scatter over 8 waves")
 
     for ep_pass in range_constexpr(BM // EP):
         # synced (EPI_1BAR): the caller's K loop closed with vmcnt(0)+lgkmcnt(0)
@@ -230,7 +235,7 @@ def p2p_scatter_epilog(lds_acc_base, accm, n_block_idx, wave, lane, *, N_OUT, BM
 
         if const_expr(wide):
             _scatter_bf16_rows_wide(
-                lds_acc_base, n_block_idx, wave, lane, BM=EP, BN=BN, NW4=4, npes=npes,
+                lds_acc_base, n_block_idx, wave, lane, BM=EP, BN=BN, NW4=8 if n_split else 4, npes=npes,
                 topk=topk, log2_max_tok=log2_max_tok, mask_max_tok=mask_max_tok,
                 recv_cap=recv_cap, token_nbytes=token_nbytes, lds_packed_off=lds_packed_off,
                 lds_weight_off=lds_weight_off, lds_peer_off=lds_peer_off,
@@ -708,6 +713,19 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
     # of units, publishes, probes and boundary hook as the three loops.
     G2_1LOOP = (remote_first and G2_EARLY and not sdma and not TRK and not G2_NEW
                 and bool(_g2_env("G2_1LOOP", 0)))
+    # G2_TAIL: the last G2_TAIL_R local m-blocks of every column run as half
+    # units (one n_block, 8 waves x 16 columns; gemm2_compute_pipe n_split,
+    # bitwise the paired results), so the last round is cut in half-unit
+    # quanta; a CTA whose column is done then takes the half units of up to
+    # G2_TAIL_S neighbour columns (+1, -1, +2, ...: mostly the same XCD, so
+    # their W2 slice is in its L2) once those columns are in their tail.
+    # Trace model (seal_kt1): own-column halves alone ~1.5 us at t64-512
+    # (24 units on 9 CTAs: 2.67 rounds -> 5.33 half rounds, same last
+    # quantum), with neighbour halves 7-17 us. R default = CTAs per column.
+    G2_TAIL = (remote_first and G2_EARLY and not sdma and not TRK and not G2_NEW
+               and not G2_1LOOP and BN == 128 and bool(_g2_env("G2_TAIL", 0)))
+    G2_TAIL_R = max(1, _g2_env("G2_TAIL_R", max(1, (int(resident_ctas) // K1_CTAS_PER_CU) // NB_CLAIM)))
+    G2_TAIL_S = max(0, min(_g2_env("G2_TAIL_S", 3), NB_CLAIM - 1))
     # Remote-first ticket -> m-block table: an upper bound on the tickets
     # (rows <= recv_cap * topk, each of the 2 LE segments pads < tile_group tiles).
     TMAP_N = _ceil_div(int(recv_cap) * int(topk), BM) + 2 * LE * max(1, int(tile_group))
@@ -777,6 +795,7 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
         + ("" if EPI_DRAIN else "_edp")
         + ("_clr" if CLR_RLX else "")
         + ("_g1l" if G2_1LOOP else "")
+        + (f"_tl{G2_TAIL_R}s{G2_TAIL_S}" if G2_TAIL else "")
         + ("_e1b" if G2_PIPE and EPI_1BAR else "")
         + "_xcc"
         + "_de_" + "_".join(str(v) for v in epoch_planes)
@@ -977,8 +996,12 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                            e_val=e_u, mid_fn=_mid if G2_FAST else None,
                            end_fn=_end if G2_FAST else None)
 
-        def run_unit(unit_bx, m_block_idx, a_row, ticket=None, slot=None):
+        def run_unit(unit_bx, m_block_idx, a_row, ticket=None, slot=None, tptr=None, n_split=False):
             # trace: the unit range covers meta + K loop + epilogue (popped at _run_unit_body's end)
+            # tptr: the column's ticket word for the claim-ahead (G2_TAIL steals);
+            # n_split: a G2_TAIL half unit (one n_block over all 8 waves).
+            if const_expr(tptr is None):
+                tptr = ticket_ptr
             ktrace.range_push("S2 G2 unit", m_block_idx)
             if const_expr(slot is None):
                 _unit_meta(a_row, ticket)
@@ -997,7 +1020,7 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
             def _tail():
                 nxt = fx.Int32(0)
                 if tx_i32 == fx.Int32(0):
-                    nxt = comm.atomic_add_agent_deferred(ticket_ptr, fx.Int32(1))
+                    nxt = comm.atomic_add_agent_deferred(tptr, fx.Int32(1))
                 nxt_box.append(nxt)
 
             def _done():
@@ -1008,7 +1031,8 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                         lds_typed_ptr(fx.Int32(lds_claim_off) + slot * fx.Int32(4), T.i32, align=4),
                     )
 
-            _run_unit_body(unit_bx, a_row, ready_fn=_ready, tail_fn=_tail, done_fn=_done)
+            _run_unit_body(unit_bx, a_row, ready_fn=_ready, tail_fn=_tail, done_fn=_done,
+                           n_split=n_split)
 
         def _unit_meta(a_row, ticket):
             # Row metadata (source token/slot, weight) sits at the A row's
@@ -1052,8 +1076,9 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                 fx.ptr_store(weight, lds_typed_ptr(fx.Int32(lds_weight_off) + mrow4, T.f32, align=4))
 
         def _run_unit_body(unit_bx, a_row, ready_fn=None, tail_fn=None, done_fn=None,
-                           e_val=None, mid_fn=None, end_fn=None):
-            unit_bx = unit_bx + wave // fx.Int32(4)  # waves 4-7: the pair's second n_block
+                           e_val=None, mid_fn=None, end_fn=None, n_split=False):
+            if const_expr(not n_split):
+                unit_bx = unit_bx + wave // fx.Int32(4)  # waves 4-7: the pair's second n_block
             # fmt: off
             ktrace.range_push("S2 G2 kloop")
             if const_expr(G2_PIPE):
@@ -1064,7 +1089,7 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                     ready_fn=ready_fn, tail_fn=tail_fn, done_fn=done_fn,
                     as_lds_off=g2_as_off if G2_AS_LDS else None, w2_nt=G2_W2_NT,
                     async_a=G2_ASYNC, e_val=e_val, a_look=G2_ALOOK, a_fold=G2_AFOLD,
-                    b_soff=G2_BSOFF)
+                    b_soff=G2_BSOFF, n_split=n_split)
                 if const_expr(mid_fn is not None):
                     mid_fn()
             else:
@@ -1081,7 +1106,7 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                 comb_inp_nbytes=comb_inp_nbytes, lds_packed_off=lds_packed_off,
                 lds_weight_off=lds_weight_off, lds_peer_off=lds_peer_off, scatter_vec=scatter_vec,
                 gpus_per_node=gpus_per_node, lds_rowptr_off=lds_rowptr_off if sdma else None,
-                pitch=EPI_P, drain=EPI_DRAIN, synced=G2_PIPE and EPI_1BAR)
+                pitch=EPI_P, drain=EPI_DRAIN, synced=G2_PIPE and EPI_1BAR, n_split=n_split)
             ktrace.range_pop()
             ktrace.range_pop()
             # fmt: on
@@ -1839,6 +1864,14 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                         # Past the last ticket the phases above have all run.
                         live = fx.Int32(0)
             if const_expr(not G2_NEW and not G2_1LOOP):
+                # G2_TAIL: tickets [tl_t0, total) of a column are its last
+                # local units; as half tickets they span [tl_t0, tl_end).
+                tl_cut = total_m_blocks
+                if const_expr(G2_TAIL):
+                    tl_a = total_m_blocks - fx.Int32(GS * G2_TAIL_R)
+                    tl_t0 = (tl_a > remote_total).select(tl_a, remote_total)
+                    tl_end = total_m_blocks + (total_m_blocks - tl_t0)
+                    tl_cut = tl_t0
                 t = _gs(claim())
                 slot = fx.Int32(1)
                 while t < remote_total:
@@ -1899,7 +1932,7 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                     # node peer's remote half is in.  Until then keep doing local
                     # units, probing (local words only) after each one; with the
                     # tickets gone it runs anyway and waits inside.
-                    rdy = (t < total_m_blocks).select(fx.Int32(0), fx.Int32(1))
+                    rdy = (t < tl_cut).select(fx.Int32(0), fx.Int32(1))
                     while rdy == fx.Int32(0):
                         m_block = tmap(t)
                         m_row0 = m_block * fx.Int32(BM)
@@ -1931,9 +1964,9 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                         fx.barrier()
                         r = fx.Int32(rocdl.readfirstlane(T.i32, fx.ptr_load(lds_typed_ptr(
                             fx.Int32(lds_claim_off + 8), T.i32, align=4)).ir_value()))
-                        rdy = (t < total_m_blocks).select(r, fx.Int32(1))
+                        rdy = (t < tl_cut).select(r, fx.Int32(1))
                     boundary_hook()
-                while t < total_m_blocks:
+                while t < tl_cut:
                     m_block = tmap(t)
                     m_row0 = m_block * fx.Int32(BM)
                     a_row = a_map_buf[m_row0 // fx.Int32(32)] * fx.Int32(32) + m_row0 % fx.Int32(32)
@@ -1962,6 +1995,53 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                         lds_typed_ptr(fx.Int32(lds_claim_off) + slot * fx.Int32(4), T.i32,
                                       align=4)).ir_value())))
                     slot = fx.Int32(1) - slot
+                if const_expr(G2_TAIL):
+                    # Half tickets: own column first (t >= tl_t0 already),
+                    # then neighbour ki: +1, -1, +2, ... Every column has the
+                    # same m-blocks, so tl_t0 / tl_end hold for all. A neighbour
+                    # is only claimed from once its word is in its tail (words
+                    # only grow), so a CTA never takes another column's full
+                    # unit; one claimed past tl_end is dropped like any other.
+                    tl_ki = fx.Int32(0)
+                    tl_col = dyn_n_block
+                    tl_ptr = ticket_ptr
+                    while tl_ki < fx.Int32(G2_TAIL_S + 1):
+                        if tl_ki > fx.Int32(0):
+                            tl_mag = (tl_ki + fx.Int32(1)) // fx.Int32(2)
+                            tl_off = ((tl_ki % fx.Int32(2)) == fx.Int32(1)).select(
+                                tl_mag, fx.Int32(NB_CLAIM) - tl_mag)
+                            tl_c = dyn_n_block + tl_off
+                            tl_col = (tl_c >= fx.Int32(NB_CLAIM)).select(tl_c - fx.Int32(NB_CLAIM), tl_c)
+                            tl_ptr = claim_ptr + fx.Int64(tl_col) * fx.Int64(4)
+                            # Thread 0 claims only if the column is in its tail
+                            # (else parks the end word); one LDS broadcast keeps
+                            # the branch CTA-uniform (claim() pattern).
+                            if tx_i32 == fx.Int32(0):
+                                tl_w = fx.Int32(comm.load_i32_global_system_relaxed(tl_ptr))
+                                tl_got = tl_end // fx.Int32(GS)
+                                if (_gs(tl_w) >= tl_t0) & (_gs(tl_w) < tl_end):
+                                    tl_got = fx.Int32(comm.atomic_add_agent(tl_ptr, fx.Int32(1)))
+                                fx.ptr_store(tl_got, lds_typed_ptr(fx.Int32(lds_claim_off), T.i32, align=4))
+                            fx.barrier()
+                            t = _gs(fx.Int32(rocdl.readfirstlane(T.i32, fx.ptr_load(
+                                lds_typed_ptr(fx.Int32(lds_claim_off), T.i32, align=4)).ir_value())))
+                            fx.barrier()
+                            slot = fx.Int32(1)
+                        while t < tl_end:
+                            tl_h = (t - tl_t0) // fx.Int32(GS)
+                            m_block = tmap(tl_t0 + fx.Int32(GS) * (tl_h // fx.Int32(2)))
+                            m_row0 = m_block * fx.Int32(BM)
+                            a_row = a_map_buf[m_row0 // fx.Int32(32)] * fx.Int32(32) + m_row0 % fx.Int32(32)
+                            unit_bx = ((m_block // fx.Int32(GS) if GS > 1 else m_block) * num_n_blocks
+                                       + tl_col * fx.Int32(NPAIR) + tl_h % fx.Int32(2))
+                            run_unit(unit_bx, m_block, a_row, ticket=t, slot=slot, tptr=tl_ptr,
+                                     n_split=True)
+                            fx.barrier()  # epilog LDS reads vs next A-load; also publishes the slot
+                            t = _gs(fx.Int32(rocdl.readfirstlane(T.i32, fx.ptr_load(
+                                lds_typed_ptr(fx.Int32(lds_claim_off) + slot * fx.Int32(4), T.i32,
+                                              align=4)).ir_value())))
+                            slot = fx.Int32(1) - slot
+                        tl_ki = tl_ki + fx.Int32(1)
 
         # Arrival is published once per kernel, not per row: every token's
         # top-k rows are spread over all experts, so a consumer could not start

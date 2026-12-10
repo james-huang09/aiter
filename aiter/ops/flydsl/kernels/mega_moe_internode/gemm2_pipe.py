@@ -67,6 +67,7 @@ def gemm2_compute_pipe(
     a_look=0,
     a_fold=False,
     b_soff=False,
+    n_split=False,
 ):
     """gemm2_compute_v2 with the K loop unrolled at compile time (K = INTER_MAX).
 
@@ -105,13 +106,23 @@ def gemm2_compute_pipe(
     (otherwise LLVM re-adds slot and column parts with a v_add per read).
     b_soff: W2 loads take the wave-uniform row/K offset in soffset and share
     one lane voffset VGPR.
+    n_split (NW=8, BN=128; MEGAMOE_INTERNODE_G2_TAIL half units): all eight
+    waves share ONE n_block, 16 columns per wave (one MFMA column block, the
+    J = wave % 2 block of the 32-column scale group wave // 2), so a unit reads
+    half the W2 bytes of an n_block pair. The wave's B-scale word is shifted
+    right by 8 * (wave % 2) so the MFMA's even scale byte select picks the
+    same E8M0 byte the paired path uses: every output element sees the same A,
+    B, scales and K order, so results are bitwise those of the paired path.
     """
     assert a_dtype in ("fp8", "fp4") and BK == 256 and BM >= 32 and NW in (4, 8)
     assert aStages >= 2 and b_stages >= 2
     is_f8_a = a_dtype == "fp8"
     a_pack = 1 if is_f8_a else 2
     A_AHEAD = aStages - 1  # A DMA runs this many K steps ahead
-    wave_c = wave % fx.Int32(4) if NW == 8 else wave
+    if const_expr(n_split):
+        assert NW == 8 and BN == 128
+    wave_c = wave % fx.Int32(4) if (NW == 8 and not n_split) else wave
+    WN = BN // 8 if n_split else BN // 4  # columns per wave
     KH_TILE_A = BK // a_pack  # A bytes per row and K tile: 256 (fp8) / 128 (fp4)
     lanes_per_row = KH_TILE_A // 16  # one LDS DMA moves 64 lanes x 16 B
     rows_per_call = 64 // lanes_per_row  # 4 (fp8) / 8 (fp4) rows per DMA
@@ -128,7 +139,7 @@ def gemm2_compute_pipe(
     n_row_groups = rows_per_wave // rows_per_call
     kMChunks = BM // 16
     kHalves = BK // 128
-    numAccN = (BN // 4) // 16
+    numAccN = WN // 16
     nPairs = max(1, numAccN // 2)
     kScaleSubBlocks = kMChunks // 2
     slot_bytes = BM * KH_TILE_A
@@ -377,12 +388,17 @@ def gemm2_compute_pipe(
     bq_base16 = [
         rocdl.readfirstlane(
             T.i32,
-            ((e * N_OUT_rt + n_block_idx * BN + wave_c * (BN // 4) + j * 16) * KH4)
+            ((e * N_OUT_rt + n_block_idx * BN + wave_c * WN + j * 16) * KH4)
             // fx.Int32(4),
         )
         for j in range_constexpr(numAccN)
     ]
-    mni_base = n_block_idx * (BN // 16 // 2) + wave_c * (BN // 64 // 2)
+    if const_expr(n_split):
+        # 32-column scale group of this wave's 16 columns; J parity via the shift.
+        mni_base = n_block_idx * (BN // 32) + wave // fx.Int32(2)
+        bs_shift = (wave % fx.Int32(2)) * fx.Int32(8)
+    else:
+        mni_base = n_block_idx * (BN // 16 // 2) + wave_c * (BN // 64 // 2)
     bscale_views = [
         scale_view(
             arg_bscale,
@@ -564,6 +580,8 @@ def gemm2_compute_pipe(
         if const_expr(not AS_LDS):
             sa = [Vec(st_sa[s][sub].load())[0] for sub in range_constexpr(kScaleSubBlocks)]
         sbw = [Vec(st_bs[s][mni].load())[0] for mni in range_constexpr(nPairs)]
+        if const_expr(n_split):
+            sbw = [fx.Int32(v).shrui(bs_shift) for v in sbw]
         rocdl.s_setprio(1)
         if const_expr(A_LOOK > 0):
             # A-fragment-major: fragment g + A_LOOK is read before group g's
