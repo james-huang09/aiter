@@ -76,7 +76,9 @@ def entry_slots() -> int:
 
 
 def noticket_enabled() -> bool:
-    return os.environ.get("MEGAMOE_INTERNODE_NOTICKET", "0") != "0"
+    # Default on at every TPR: replay safety crit_rs3/rs4 bitwise clean (t64-1024 + 96)
+    # and A/B crit_ab6 -1..-5 us. MEGAMOE_INTERNODE_NOTICKET=0 restores the ticket.
+    return os.environ.get("MEGAMOE_INTERNODE_NOTICKET", "1") != "0"
 
 MAX_FUSED_TOKENS_PER_RANK = 16384
 MAX_FUSED_MODEL_DIM = 8192
