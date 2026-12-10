@@ -383,7 +383,8 @@ def _compile_stage1(
     # of nt, so a later plane's job of the same expert / n-tile may still
     # find it in L2 or MALL (t1024 split_local: local groups run during the
     # rail wait, remote groups of the same experts after it).
-    G1_W1C = bool(_g1_switch("G1_W1C", 0))
+    # Default on at mtpr 512 only (same-session A/B 12-10: 512 -2.2%, 1024 +1.3%).
+    G1_W1C = bool(_g1_switch("G1_W1C", int(MAX_TOKENS == 512)))
     _RQ_PENDING = -2
 
     kh_tile = BK if A_DTYPE == "fp8" else BK // 2
