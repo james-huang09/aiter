@@ -620,6 +620,41 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
         SP_LAST, SP_RUN = 255, 192  # i32 slots in SP_GS: "last plan CTA", per-peer run start
         if SP_SUM + 8 * 4 > compute_lds_bytes:
             raise ValueError("sdma plan scratch does not fit the GEMM LDS union")
+    # GEMM2 unit scheduling switches (G2_EARLY path, no SDMA / token_ready).
+    #   G2_HEAD: unit start issues the a_tile_map and expert-id loads together
+    #     (the expert id is passed into gemm2_compute_pipe), remote-first maps a
+    #     ticket through an LDS table built once per CTA instead of a binary
+    #     search, and the row metadata loaded after the A prologue is stored to
+    #     LDS after the K loop's closing drain instead of right away (that store
+    #     waited for every prologue load).
+    #   G2_FAST: the next unit (claimed ahead during the K loop) is resolved
+    #     during this unit's epilogue: its m-block, A row, expert id and Stage1
+    #     group-ready word are loaded there, so the next unit starts its W2
+    #     prologue at once and, with its group ready, skips the ready poll and
+    #     its barrier. Each wave checks the group itself (no CTA barrier).
+    #   G2_STEAL=S: a CTA whose n-block-pair column has no m-block left takes
+    #     m-blocks from the next S columns (the last phase only on remote-first).
+    # All three default off at every TPR: M4 EP16 A/B (TPR 64..1024) within
+    # noise. ktrace: G2_FAST cuts the per-CTA group wait 5-7x but the unit time
+    # stays (the K loop waits for the same W2 bytes; GEMM2 is fetch-bound).
+    _g2_new_ok = G2_EARLY and not sdma and not TRK
+
+    def _g2_env(name, auto):
+        v = os.environ.get(f"MEGAMOE_INTERNODE_{name}", "auto")
+        return int(auto) if v == "auto" else int(v)
+
+    G2_HEAD = _g2_new_ok and bool(_g2_env("G2_HEAD", 0))
+    G2_FAST = _g2_new_ok and bool(_g2_env("G2_FAST", 0))
+    G2_STEAL = _g2_env("G2_STEAL", 0) if _g2_new_ok else 0
+    G2_STEAL = max(0, min(int(G2_STEAL), NB_CLAIM - 1))
+    G2_NEW = G2_HEAD or G2_FAST or G2_STEAL > 0
+    # Remote-first ticket -> m-block table: an upper bound on the tickets
+    # (rows <= recv_cap * topk, each of the 2 LE segments pads < tile_group tiles).
+    TMAP_N = _ceil_div(int(recv_cap) * int(topk), BM) + 2 * LE * max(1, int(tile_group))
+    G2_TMAP = remote_first and (G2_HEAD or G2_FAST) and TMAP_N * 4 <= 32 * 1024
+    tab_map = lds_bytes
+    if G2_TMAP:
+        lds_bytes = tab_map + 4 * TMAP_N
     SEARCH_STEPS = []
     _st = 1
     while _st * 2 < max(LE, 1):
@@ -672,6 +707,9 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
         + ("s" if G2_AS_LDS else "")
         + ("n" if G2_W2_NT else "")
         + ("y" if G2_ASYNC else "")
+        + ("_gh" if G2_HEAD else "")
+        + ("_gf" if G2_FAST else "")
+        + (f"_gt{G2_STEAL}" if G2_STEAL else "")
         + "_xcc"
         + "_de_" + "_".join(str(v) for v in epoch_planes)
         # Symbols cannot contain '-'; encode negative strides with an m prefix.
@@ -827,6 +865,50 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                      | to_send.select(fx.Int32(-2147483648), fx.Int32(0)))
                     if TRK else land)
 
+        def run_unit_new(unit_bx, a_row, slot, tptr, e_u, g_u, pre_box):
+            # G2_NEW unit (G2_EARLY pipe): see G2_HEAD / G2_FAST. tptr: the
+            # ticket word of the column this unit came from (G2_STEAL moves it).
+            # pre_box (G2_FAST) receives the next unit's resolved state.
+            nxt_box = []
+            meta_box = []
+
+            def _ready():
+                if const_expr(G2_FAST):
+                    _wave_wait_group(a_row, g_u)
+                else:
+                    wait_group(a_row)
+                if const_expr(G2_HEAD):
+                    return lambda: meta_box.extend(_unit_meta_load(a_row))
+                return lambda: _unit_meta(a_row, None)
+
+            def _tail():
+                nxt = fx.Int32(0)
+                if tx_i32 == fx.Int32(0):
+                    nxt = comm.atomic_add_agent_deferred(tptr, fx.Int32(1))
+                nxt_box.append(nxt)
+
+            def _done():
+                if tx_i32 == fx.Int32(0):
+                    fx.ptr_store(
+                        nxt_box[0],
+                        lds_typed_ptr(fx.Int32(lds_claim_off) + slot * fx.Int32(4), T.i32, align=4),
+                    )
+                if const_expr(G2_HEAD):
+                    _unit_meta_store(a_row, meta_box[0], meta_box[1])
+
+            issued = []
+
+            def _mid():
+                # After the close barrier: the next ticket is in LDS.
+                issued.extend(_g2_prefetch_issue(slot))
+
+            def _end():
+                pre_box.extend(_g2_prefetch_finish(*issued))
+
+            _run_unit_body(unit_bx, a_row, ready_fn=_ready, tail_fn=_tail, done_fn=_done,
+                           e_val=e_u, mid_fn=_mid if G2_FAST else None,
+                           end_fn=_end if G2_FAST else None)
+
         def run_unit(unit_bx, m_block_idx, a_row, ticket=None, slot=None):
             if const_expr(slot is None):
                 _unit_meta(a_row, ticket)
@@ -887,7 +969,20 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                 if const_expr(sdma):
                     _sdma_row_target(packed, ticket)
 
-        def _run_unit_body(unit_bx, a_row, ready_fn=None, tail_fn=None, done_fn=None):
+        def _unit_meta_load(a_row):
+            # G2_HEAD: every thread loads its row's metadata (lanes past GBM
+            # wrap around, same lines); _unit_meta_store keeps rows < GBM.
+            sorted_pos = a_row + tx_i32 % fx.Int32(GBM)
+            return [stids_buf[sorted_pos], sweights_buf[sorted_pos]]
+
+        def _unit_meta_store(a_row, packed, weight):
+            if tx_i32 < fx.Int32(GBM):
+                mrow4 = (tx_i32 + (a_row < fx.Int32(0)).select(a_row, fx.Int32(0))) * fx.Int32(4)
+                fx.ptr_store(packed, lds_typed_ptr(fx.Int32(lds_packed_off) + mrow4, T.i32, align=4))
+                fx.ptr_store(weight, lds_typed_ptr(fx.Int32(lds_weight_off) + mrow4, T.f32, align=4))
+
+        def _run_unit_body(unit_bx, a_row, ready_fn=None, tail_fn=None, done_fn=None,
+                           e_val=None, mid_fn=None, end_fn=None):
             unit_bx = unit_bx + wave // fx.Int32(4)  # waves 4-7: the pair's second n_block
             # fmt: off
             if const_expr(G2_PIPE):
@@ -897,7 +992,9 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                     explicit_a_row=a_row, eids_stride=GS, NW=WAVES, a_dtype=a_dtype, b_stages=G2_BSTAGES,
                     ready_fn=ready_fn, tail_fn=tail_fn, done_fn=done_fn,
                     as_lds_off=g2_as_off if G2_AS_LDS else None, w2_nt=G2_W2_NT,
-                    async_a=G2_ASYNC)
+                    async_a=G2_ASYNC, e_val=e_val)
+                if const_expr(mid_fn is not None):
+                    mid_fn()
             else:
                 accm_vecs, _m_row, n_block_idx, _n_out_rt = gemm2_compute_v2(lds_base_i32, arg_ascale, arg_bq,
                     arg_bscale, arg_eids, arg_aq, i32_max_m_blocks, unit_bx, lane, wave, i32_inter, i32_hidden,
@@ -911,6 +1008,8 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                 lds_weight_off=lds_weight_off, lds_peer_off=lds_peer_off, scatter_vec=scatter_vec,
                 gpus_per_node=gpus_per_node, lds_rowptr_off=lds_rowptr_off if sdma else None)
             # fmt: on
+            if const_expr(end_fn is not None):
+                end_fn()
 
         if const_expr(grp_sync is not None):
             gs_ready = arena_ptr + fx.Int64(grp_sync[0]) + _par * fx.Int64(grp_sync[1])
@@ -928,6 +1027,73 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                         fx.rocdl.s_sleep(SK_POLL)
                         gv = fx.Int32(comm.load_i32_global_system_relaxed(gaddr))
                 fx.barrier()
+
+        def _group_word(a_row):
+            return gs_ready + fx.Int64(a_row // fx.Int32(32 * int(grp_sync[2]))) * fx.Int64(4)
+
+        def _wave_wait_group(a_row, g_pre):
+            # G2_FAST: each wave checks the unit's group itself (g_pre: the
+            # word as loaded during the previous unit's epilogue, or a value
+            # != gs_gen), so no CTA barrier is needed; a wave issues its A DMA
+            # only after it saw the group ready (as thread 0 did before).
+            if const_expr(grp_sync is not None):
+                gaddr = _group_word(a_row)
+                gv = fx.Int32(rocdl.readfirstlane(T.i32, fx.Int32(g_pre).ir_value()))
+                while gv != gs_gen:
+                    gv = fx.Int32(rocdl.readfirstlane(
+                        T.i32, fx.Int32(comm.load_i32_global_system_relaxed(gaddr)).ir_value()))
+                    if gv != gs_gen:
+                        fx.rocdl.s_sleep(SK_POLL)
+
+        def _g2_not_ready():
+            # A group word value that is never the current generation.
+            if const_expr(grp_sync is not None):
+                return gs_gen + fx.Int32(1)
+            return fx.Int32(0)
+
+        eids_buf = ptr_buf_tensor(arg_eids, fx.Int32)
+
+        def _g2_amap_eidx(m_block):
+            # (a_tile_map index, eids index) of m-block m_block (remote-first:
+            # a 32-row Stage1 tile; plain: a GBM-row GEMM2 m-block).
+            if const_expr(remote_first):
+                return m_block, ((m_block // fx.Int32(GS)) * fx.Int32(GS) if GS > 1 else m_block)
+            return _gs(m_block), _gs(m_block)
+
+        def _g2_resolve_now(t):
+            # (m-block, A row, expert id, group word) of ticket t (< total), with
+            # the a_tile_map and expert-id loads issued together. A ticket past
+            # the end resolves as ticket 0 (in bounds, never run).
+            t = (t < total_m_blocks).select(t, fx.Int32(0))
+            m_block = _g2_tmap(t) if remote_first else t
+            ai, ei = _g2_amap_eidx(m_block)
+            am = a_map_buf[ai]
+            ev = eids_buf[ei]
+            a_row = fx.Int32(rocdl.readfirstlane(T.i32, fx.Int32(am).ir_value())) * fx.Int32(BM)
+            e_u = fx.Int32(rocdl.readfirstlane(T.i32, fx.Int32(ev).ir_value()))
+            return m_block, a_row, e_u, _g2_not_ready()
+
+        def _g2_prefetch_issue(slot):
+            # G2_FAST, right after the K loop's close barrier: the next ticket
+            # (parked in LDS slot by thread 0) -> its m-block; issue its
+            # a_tile_map and expert-id loads. Not waited for here: they land
+            # during the epilogue.
+            t_n = _tk(fx.Int32(rocdl.readfirstlane(T.i32, fx.ptr_load(
+                lds_typed_ptr(fx.Int32(lds_claim_off) + slot * fx.Int32(4), T.i32,
+                              align=4)).ir_value())))
+            t_c = (t_n < total_m_blocks).select(t_n, fx.Int32(0))
+            m_n = _g2_tmap(t_c) if remote_first else t_c
+            ai, ei = _g2_amap_eidx(m_n)
+            return [m_n, a_map_buf[ai], eids_buf[ei]]
+
+        def _g2_prefetch_finish(m_n, am, ev):
+            # After the epilogue: the A row (its load is long done) and the
+            # group word load, consumed by the next unit after its W2 prologue.
+            a_row_n = fx.Int32(rocdl.readfirstlane(T.i32, fx.Int32(am).ir_value())) * fx.Int32(BM)
+            g_n = fx.Int32(0)
+            if const_expr(grp_sync is not None):
+                g_n = fx.Int32(comm.load_i32_global_system_relaxed(_group_word(a_row_n)))
+            return [m_n, a_row_n, fx.Int32(ev), g_n]
 
         cumsum0 = global_typed_ptr(arg_cumsum, T.i32)[0]
         # Remote-first maps tickets in 32-row Stage1 tiles. The plain path
@@ -949,12 +1115,14 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
         dyn_n0 = dyn_n_block * fx.Int32(NPAIR)  # its first n_block
         ticket_ptr = claim_ptr + fx.Int64(dyn_n_block) * fx.Int64(4)
 
-        def claim():
+        def claim(tptr=None):
             # Thread 0 takes the next m-block of this CTA's n_block; the CTA
             # reads it back from LDS.
+            if const_expr(tptr is None):
+                tptr = ticket_ptr
             if tx_i32 == fx.Int32(0):
                 fx.ptr_store(
-                    fx.Int32(comm.atomic_add_agent(ticket_ptr, fx.Int32(1))),
+                    fx.Int32(comm.atomic_add_agent(tptr, fx.Int32(1))),
                     lds_typed_ptr(fx.Int32(lds_claim_off), T.i32, align=4),
                 )
             fx.barrier()
@@ -963,7 +1131,62 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
             fx.barrier()
             return got
 
-        if const_expr(not remote_first):
+        def _tk(x):
+            # A claim word -> ticket (remote-first tickets count 32-row tiles).
+            return _gs(x) if remote_first else x
+
+        def _g2_first(t):
+            # State carried into the unit of ticket t (G2_FAST: resolved now).
+            if const_expr(G2_FAST):
+                return _g2_resolve_now(t)
+            return fx.Int32(0), fx.Int32(0), fx.Int32(0), fx.Int32(0)
+
+        def _g2_new_step(t, slot, m_c, ar_c, e_c, g_c, col):
+            # One G2_NEW unit at ticket t of column col; returns the next
+            # (ticket, slot, carried state).
+            if const_expr(G2_FAST):
+                m_block = m_c
+                a_row = ar_c
+                e_u = fx.Int32(rocdl.readfirstlane(T.i32, fx.Int32(e_c).ir_value()))
+                g_u = g_c
+            else:
+                m_block, a_row, e_u, g_u = _g2_resolve_now(t)
+            ub = m_block // fx.Int32(GS) if (remote_first and GS > 1) else m_block
+            tptr = claim_ptr + fx.Int64(col) * fx.Int64(4)
+            pre = []
+            run_unit_new(ub * num_n_blocks + col * fx.Int32(NPAIR), a_row, slot, tptr,
+                         e_u, g_u, pre)
+            fx.barrier()  # epilog LDS reads vs next A-load; also publishes the slot
+            t_n = _tk(fx.Int32(rocdl.readfirstlane(T.i32, fx.ptr_load(
+                lds_typed_ptr(fx.Int32(lds_claim_off) + slot * fx.Int32(4), T.i32,
+                              align=4)).ir_value())))
+            if const_expr(G2_FAST):
+                return t_n, fx.Int32(1) - slot, pre[0], pre[1], pre[2], pre[3]
+            return t_n, fx.Int32(1) - slot, m_c, ar_c, e_c, g_c
+
+        def _g2_drain(t, slot, m_c, ar_c, e_c, g_c, col, steal):
+            # Units until no ticket is left; G2_STEAL: then the next ``steal``
+            # columns' remaining m-blocks, one column after the other.
+            while t < total_m_blocks:
+                t, slot, m_c, ar_c, e_c, g_c = _g2_new_step(t, slot, m_c, ar_c, e_c, g_c, col)
+            if const_expr(steal > 0):
+                k = fx.Int32(0)
+                while k < fx.Int32(steal):
+                    k = k + fx.Int32(1)
+                    c1 = col + fx.Int32(1)
+                    col = (c1 == fx.Int32(NB_CLAIM)).select(fx.Int32(0), c1)
+                    t = _tk(claim(claim_ptr + fx.Int64(col) * fx.Int64(4)))
+                    m_c, ar_c, e_c, g_c = _g2_first(t)
+                    slot = fx.Int32(1)
+                    while t < total_m_blocks:
+                        t, slot, m_c, ar_c, e_c, g_c = _g2_new_step(t, slot, m_c, ar_c, e_c, g_c, col)
+
+        if const_expr(not remote_first and G2_NEW):
+            t = claim()
+            m_c, ar_c, e_c, g_c = _g2_first(t)
+            _g2_drain(t, fx.Int32(1), m_c, ar_c, e_c, g_c, dyn_n_block, G2_STEAL)
+
+        if const_expr(not remote_first and not G2_NEW):
             # The next ticket is fetched while this unit runs: thread 0 issues
             # the atomic before the A loads and parks the result in the other
             # LDS slot after them, so its latency hides behind the loads and
@@ -1047,6 +1270,19 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                 if const_expr(not uniform):
                     return m
                 return fx.Int32(rocdl.readfirstlane(T.i32, m.ir_value()))
+
+            if const_expr(G2_TMAP):
+                # Ticket -> m-block for every ticket once (one thread a ticket):
+                # a unit start then reads one LDS word instead of the search's
+                # chain of dependent LDS reads.
+                for _ti in range(tx_i32, _min_rt(total_m_blocks, fx.Int32(TMAP_N)), fx.Int32(THREADS_K1)):
+                    fx.ptr_store(tmap(_ti, uniform=False), _lds(tab_map, _ti))
+                fx.barrier()
+
+            def _g2_tmap(t):
+                if const_expr(G2_TMAP):
+                    return fx.Int32(rocdl.readfirstlane(T.i32, fx.ptr_load(_lds(tab_map, t)).ir_value()))
+                return tmap(t)
 
             if const_expr(sdma):
                 # Chunk geometry of one half of L tickets: SD_CT tickets a chunk.
@@ -1424,44 +1660,16 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                                fx.Int32(THREADS_K1)):
                     fx.ptr_store(fx.Int32(0), _tr_lw(12 + w))
                 fx.barrier()
-            t = _gs(claim())
-            slot = fx.Int32(1)
-            while t < remote_total:
-                m_block = tmap(t)
-                m_row0 = m_block * fx.Int32(BM)
-                a_row = a_map_buf[m_row0 // fx.Int32(32)] * fx.Int32(32) + m_row0 % fx.Int32(32)
-                unit_bx = (m_block // fx.Int32(GS) if GS > 1 else m_block) * num_n_blocks + dyn_n0
-                if const_expr(G2_EARLY):
-                    run_unit(unit_bx, m_block, a_row, ticket=t, slot=slot)
-                else:
-                    nxt = fx.Int32(0)
-                    if tx_i32 == fx.Int32(0):
-                        nxt = fx.Int32(comm.atomic_add_agent(ticket_ptr, fx.Int32(1)))
-                    wait_group(a_row)
-                    issue_all_a_loads(a_row)
-                    if tx_i32 == fx.Int32(0):
-                        fx.ptr_store(
-                            nxt,
-                            lds_typed_ptr(fx.Int32(lds_claim_off) + slot * fx.Int32(4), T.i32, align=4),
-                        )
-                    rocdl.sched_barrier(0)
-                    run_unit(unit_bx, m_block, a_row, ticket=t)
-                fx.barrier()  # epilog LDS reads vs next A-load; also publishes the slot
-                if const_expr(sdma):
-                    _sd_count(t, False)
-                if const_expr(unit_hook is not None):  # token_ready only
-                    # The hook emits IR synchronously in this iteration; it never stores the callback.
-                    unit_hook(_tr_lw, lambda: _tr_count_tx0(m_block), _tr_count_rows)  # noqa: B023
-                t = _gs(fx.Int32(rocdl.readfirstlane(T.i32, fx.ptr_load(
-                    lds_typed_ptr(fx.Int32(lds_claim_off) + slot * fx.Int32(4), T.i32,
-                                  align=4)).ir_value())))
-                slot = fx.Int32(1) - slot
-            # This CTA has no remote m-block left (its held ticket is local or
-            # past the end).  The last CTA here tells the node peers that the
-            # remote-source half of kernel1 has been pushed (word 8 + local
-            # rank), so they can reduce and ship the remote plane while the
-            # local half is still in GEMM2.
-            if const_expr(not TRK):  # noqa: SIM102
+            if const_expr(G2_NEW):
+                # Same phases as below; G2_STEAL only in the last (local)
+                # phase, after boundary_hook: by then every column's remote
+                # tickets are claimed and done, so a stolen ticket is local.
+                t = _gs(claim())
+                m_c, ar_c, e_c, g_c = _g2_first(t)
+                slot = fx.Int32(1)
+                col = dyn_n_block
+                while t < remote_total:
+                    t, slot, m_c, ar_c, e_c, g_c = _g2_new_step(t, slot, m_c, ar_c, e_c, g_c, col)
                 if tx_i32 == fx.Int32(0):
                     rdone = fx.Int32(comm.atomic_add_agent(
                         arg_arrival_count + fx.Int64((claim_word + num_n_blocks_c + 1) * 4),
@@ -1475,13 +1683,110 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                                 peer + arrival_delta_rt
                                 + fx.Int64(i32_local_rank + fx.Int32(gpus_per_node)) * fx.Int64(8),
                                 i64_generation)
-            if const_expr(boundary_hook is not None):  # passed together with boundary_probe
-                # Part 1 (remote plane reduce + rail post) runs once every
-                # node peer's remote half is in.  Until then keep doing local
-                # units, probing (local words only) after each one; with the
-                # tickets gone it runs anyway and waits inside.
-                rdy = (t < total_m_blocks).select(fx.Int32(0), fx.Int32(1))
-                while rdy == fx.Int32(0):
+                if const_expr(boundary_hook is not None):
+                    rdy = (t < total_m_blocks).select(fx.Int32(0), fx.Int32(1))
+                    while rdy == fx.Int32(0):
+                        t, slot, m_c, ar_c, e_c, g_c = _g2_new_step(t, slot, m_c, ar_c, e_c, g_c, col)
+                        boundary_probe(lds_typed_ptr(fx.Int32(lds_claim_off + 8), T.i32, align=4))
+                        fx.barrier()
+                        r = fx.Int32(rocdl.readfirstlane(T.i32, fx.ptr_load(lds_typed_ptr(
+                            fx.Int32(lds_claim_off + 8), T.i32, align=4)).ir_value()))
+                        rdy = (t < total_m_blocks).select(r, fx.Int32(1))
+                    boundary_hook()
+                _g2_drain(t, slot, m_c, ar_c, e_c, g_c, col,
+                          G2_STEAL if boundary_hook is not None else 0)
+            if const_expr(not G2_NEW):
+                t = _gs(claim())
+                slot = fx.Int32(1)
+                while t < remote_total:
+                    m_block = tmap(t)
+                    m_row0 = m_block * fx.Int32(BM)
+                    a_row = a_map_buf[m_row0 // fx.Int32(32)] * fx.Int32(32) + m_row0 % fx.Int32(32)
+                    unit_bx = (m_block // fx.Int32(GS) if GS > 1 else m_block) * num_n_blocks + dyn_n0
+                    if const_expr(G2_EARLY):
+                        run_unit(unit_bx, m_block, a_row, ticket=t, slot=slot)
+                    else:
+                        nxt = fx.Int32(0)
+                        if tx_i32 == fx.Int32(0):
+                            nxt = fx.Int32(comm.atomic_add_agent(ticket_ptr, fx.Int32(1)))
+                        wait_group(a_row)
+                        issue_all_a_loads(a_row)
+                        if tx_i32 == fx.Int32(0):
+                            fx.ptr_store(
+                                nxt,
+                                lds_typed_ptr(fx.Int32(lds_claim_off) + slot * fx.Int32(4), T.i32, align=4),
+                            )
+                        rocdl.sched_barrier(0)
+                        run_unit(unit_bx, m_block, a_row, ticket=t)
+                    fx.barrier()  # epilog LDS reads vs next A-load; also publishes the slot
+                    if const_expr(sdma):
+                        _sd_count(t, False)
+                    if const_expr(unit_hook is not None):  # token_ready only
+                        # The hook emits IR synchronously in this iteration; it never stores the callback.
+                        unit_hook(_tr_lw, lambda: _tr_count_tx0(m_block), _tr_count_rows)  # noqa: B023
+                    t = _gs(fx.Int32(rocdl.readfirstlane(T.i32, fx.ptr_load(
+                        lds_typed_ptr(fx.Int32(lds_claim_off) + slot * fx.Int32(4), T.i32,
+                                      align=4)).ir_value())))
+                    slot = fx.Int32(1) - slot
+                # This CTA has no remote m-block left (its held ticket is local or
+                # past the end).  The last CTA here tells the node peers that the
+                # remote-source half of kernel1 has been pushed (word 8 + local
+                # rank), so they can reduce and ship the remote plane while the
+                # local half is still in GEMM2.
+                if const_expr(not TRK):  # noqa: SIM102
+                    if tx_i32 == fx.Int32(0):
+                        rdone = fx.Int32(comm.atomic_add_agent(
+                            arg_arrival_count + fx.Int64((claim_word + num_n_blocks_c + 1) * 4),
+                            fx.Int32(1)))
+                        if rdone == fx.Int32(n_workers - 1):
+                            comm.fence_system_release()
+                            for _p in range_constexpr(gpus_per_node):
+                                peer = fx.Int64(fx.ptr_load(lds_typed_ptr(
+                                    fx.Int32(lds_peer_off + _p * 8), T.i64, align=8)))
+                                comm.store_i64_global_system_relaxed(
+                                    peer + arrival_delta_rt
+                                    + fx.Int64(i32_local_rank + fx.Int32(gpus_per_node)) * fx.Int64(8),
+                                    i64_generation)
+                if const_expr(boundary_hook is not None):  # passed together with boundary_probe
+                    # Part 1 (remote plane reduce + rail post) runs once every
+                    # node peer's remote half is in.  Until then keep doing local
+                    # units, probing (local words only) after each one; with the
+                    # tickets gone it runs anyway and waits inside.
+                    rdy = (t < total_m_blocks).select(fx.Int32(0), fx.Int32(1))
+                    while rdy == fx.Int32(0):
+                        m_block = tmap(t)
+                        m_row0 = m_block * fx.Int32(BM)
+                        a_row = a_map_buf[m_row0 // fx.Int32(32)] * fx.Int32(32) + m_row0 % fx.Int32(32)
+                        unit_bx = (m_block // fx.Int32(GS) if GS > 1 else m_block) * num_n_blocks + dyn_n0
+                        if const_expr(G2_EARLY):
+                            run_unit(unit_bx, m_block, a_row, ticket=t, slot=slot)
+                        else:
+                            nxt = fx.Int32(0)
+                            if tx_i32 == fx.Int32(0):
+                                nxt = fx.Int32(comm.atomic_add_agent(ticket_ptr, fx.Int32(1)))
+                            wait_group(a_row)
+                            issue_all_a_loads(a_row)
+                            if tx_i32 == fx.Int32(0):
+                                fx.ptr_store(
+                                    nxt,
+                                    lds_typed_ptr(fx.Int32(lds_claim_off) + slot * fx.Int32(4), T.i32, align=4),
+                                )
+                            rocdl.sched_barrier(0)
+                            run_unit(unit_bx, m_block, a_row, ticket=t)
+                        fx.barrier()  # epilog LDS reads vs next A-load; also publishes the slot
+                        if const_expr(sdma):
+                            _sd_count(t, True)
+                        t = _gs(fx.Int32(rocdl.readfirstlane(T.i32, fx.ptr_load(
+                            lds_typed_ptr(fx.Int32(lds_claim_off) + slot * fx.Int32(4), T.i32,
+                                          align=4)).ir_value())))
+                        slot = fx.Int32(1) - slot
+                        boundary_probe(lds_typed_ptr(fx.Int32(lds_claim_off + 8), T.i32, align=4))
+                        fx.barrier()
+                        r = fx.Int32(rocdl.readfirstlane(T.i32, fx.ptr_load(lds_typed_ptr(
+                            fx.Int32(lds_claim_off + 8), T.i32, align=4)).ir_value()))
+                        rdy = (t < total_m_blocks).select(r, fx.Int32(1))
+                    boundary_hook()
+                while t < total_m_blocks:
                     m_block = tmap(t)
                     m_row0 = m_block * fx.Int32(BM)
                     a_row = a_map_buf[m_row0 // fx.Int32(32)] * fx.Int32(32) + m_row0 % fx.Int32(32)
@@ -1504,45 +1809,12 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                     fx.barrier()  # epilog LDS reads vs next A-load; also publishes the slot
                     if const_expr(sdma):
                         _sd_count(t, True)
+                    if const_expr(unit_hook is not None):
+                        unit_hook(_tr_lw, None, None)
                     t = _gs(fx.Int32(rocdl.readfirstlane(T.i32, fx.ptr_load(
                         lds_typed_ptr(fx.Int32(lds_claim_off) + slot * fx.Int32(4), T.i32,
                                       align=4)).ir_value())))
                     slot = fx.Int32(1) - slot
-                    boundary_probe(lds_typed_ptr(fx.Int32(lds_claim_off + 8), T.i32, align=4))
-                    fx.barrier()
-                    r = fx.Int32(rocdl.readfirstlane(T.i32, fx.ptr_load(lds_typed_ptr(
-                        fx.Int32(lds_claim_off + 8), T.i32, align=4)).ir_value()))
-                    rdy = (t < total_m_blocks).select(r, fx.Int32(1))
-                boundary_hook()
-            while t < total_m_blocks:
-                m_block = tmap(t)
-                m_row0 = m_block * fx.Int32(BM)
-                a_row = a_map_buf[m_row0 // fx.Int32(32)] * fx.Int32(32) + m_row0 % fx.Int32(32)
-                unit_bx = (m_block // fx.Int32(GS) if GS > 1 else m_block) * num_n_blocks + dyn_n0
-                if const_expr(G2_EARLY):
-                    run_unit(unit_bx, m_block, a_row, ticket=t, slot=slot)
-                else:
-                    nxt = fx.Int32(0)
-                    if tx_i32 == fx.Int32(0):
-                        nxt = fx.Int32(comm.atomic_add_agent(ticket_ptr, fx.Int32(1)))
-                    wait_group(a_row)
-                    issue_all_a_loads(a_row)
-                    if tx_i32 == fx.Int32(0):
-                        fx.ptr_store(
-                            nxt,
-                            lds_typed_ptr(fx.Int32(lds_claim_off) + slot * fx.Int32(4), T.i32, align=4),
-                        )
-                    rocdl.sched_barrier(0)
-                    run_unit(unit_bx, m_block, a_row, ticket=t)
-                fx.barrier()  # epilog LDS reads vs next A-load; also publishes the slot
-                if const_expr(sdma):
-                    _sd_count(t, True)
-                if const_expr(unit_hook is not None):
-                    unit_hook(_tr_lw, None, None)
-                t = _gs(fx.Int32(rocdl.readfirstlane(T.i32, fx.ptr_load(
-                    lds_typed_ptr(fx.Int32(lds_claim_off) + slot * fx.Int32(4), T.i32,
-                                  align=4)).ir_value())))
-                slot = fx.Int32(1) - slot
 
         # Arrival is published once per kernel, not per row: every token's
         # top-k rows are spread over all experts, so a consumer could not start
