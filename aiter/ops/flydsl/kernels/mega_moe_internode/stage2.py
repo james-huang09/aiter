@@ -722,7 +722,7 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
     # Trace model (seal_kt1): own-column halves alone ~1.5 us at t64-512
     # (24 units on 9 CTAs: 2.67 rounds -> 5.33 half rounds, same last
     # quantum), with neighbour halves 7-17 us. R default = CTAs per column.
-    G2_TAIL = (remote_first and G2_EARLY and not sdma and not TRK and not G2_NEW
+    G2_TAIL = (G2_EARLY and not sdma and not TRK and not G2_NEW
                and not G2_1LOOP and BN == 128 and bool(_g2_env("G2_TAIL", 0)))
     G2_TAIL_R = max(1, _g2_env("G2_TAIL_R", max(1, (int(resident_ctas) // K1_CTAS_PER_CU) // NB_CLAIM)))
     G2_TAIL_S = max(0, min(_g2_env("G2_TAIL_S", 3), NB_CLAIM - 1))
@@ -1285,6 +1285,52 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                     while t < total_m_blocks:
                         t, slot, m_c, ar_c, e_c, g_c = _g2_new_step(t, slot, m_c, ar_c, e_c, g_c, col)
 
+        def _g2_tail_loop(t, slot, tl_t0, tl_end, step, resolve):
+            # G2_TAIL half tickets [tl_t0, tl_end) (step: ticket stride of one
+            # unit): own column first (t >= tl_t0 already), then neighbour ki:
+            # +1, -1, +2, ... Every column has the same m-blocks, so tl_t0 /
+            # tl_end hold for all. A neighbour is only claimed from once its
+            # word is in its tail (words only grow), so a CTA never takes
+            # another column's full unit; one claimed past tl_end is dropped
+            # like any other. resolve(full-unit ticket) -> (m_block, A row,
+            # m-block index of the unit_bx).
+            tl_ki = fx.Int32(0)
+            tl_col = dyn_n_block
+            tl_ptr = ticket_ptr
+            while tl_ki < fx.Int32(G2_TAIL_S + 1):
+                if tl_ki > fx.Int32(0):
+                    tl_mag = (tl_ki + fx.Int32(1)) // fx.Int32(2)
+                    tl_off = ((tl_ki % fx.Int32(2)) == fx.Int32(1)).select(
+                        tl_mag, fx.Int32(NB_CLAIM) - tl_mag)
+                    tl_c = dyn_n_block + tl_off
+                    tl_col = (tl_c >= fx.Int32(NB_CLAIM)).select(tl_c - fx.Int32(NB_CLAIM), tl_c)
+                    tl_ptr = claim_ptr + fx.Int64(tl_col) * fx.Int64(4)
+                    # Thread 0 claims only if the column is in its tail (else
+                    # parks the end word); one LDS broadcast keeps the branch
+                    # CTA-uniform (claim() pattern).
+                    if tx_i32 == fx.Int32(0):
+                        tl_w = fx.Int32(comm.load_i32_global_system_relaxed(tl_ptr))
+                        tl_got = tl_end // fx.Int32(step)
+                        if (_tk(tl_w) >= tl_t0) & (_tk(tl_w) < tl_end):
+                            tl_got = fx.Int32(comm.atomic_add_agent(tl_ptr, fx.Int32(1)))
+                        fx.ptr_store(tl_got, lds_typed_ptr(fx.Int32(lds_claim_off), T.i32, align=4))
+                    fx.barrier()
+                    t = _tk(fx.Int32(rocdl.readfirstlane(T.i32, fx.ptr_load(
+                        lds_typed_ptr(fx.Int32(lds_claim_off), T.i32, align=4)).ir_value())))
+                    fx.barrier()
+                    slot = fx.Int32(1)
+                while t < tl_end:
+                    tl_h = (t - tl_t0) // fx.Int32(step)
+                    tl_mb, tl_ar, tl_ub = resolve(tl_t0 + fx.Int32(step) * (tl_h // fx.Int32(2)))
+                    run_unit(tl_ub * num_n_blocks + tl_col * fx.Int32(NPAIR) + tl_h % fx.Int32(2),
+                             tl_mb, tl_ar, ticket=t, slot=slot, tptr=tl_ptr, n_split=True)
+                    fx.barrier()  # epilog LDS reads vs next A-load; also publishes the slot
+                    t = _tk(fx.Int32(rocdl.readfirstlane(T.i32, fx.ptr_load(
+                        lds_typed_ptr(fx.Int32(lds_claim_off) + slot * fx.Int32(4), T.i32,
+                                      align=4)).ir_value())))
+                    slot = fx.Int32(1) - slot
+                tl_ki = tl_ki + fx.Int32(1)
+
         if const_expr(not remote_first and G2_NEW):
             t = claim()
             m_c, ar_c, e_c, g_c = _g2_first(t)
@@ -1295,9 +1341,15 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
             # the atomic before the A loads and parks the result in the other
             # LDS slot after them, so its latency hides behind the loads and
             # each unit keeps the single barrier the static loop had.
+            pl_cut = total_m_blocks
+            if const_expr(G2_TAIL):
+                pl_a = total_m_blocks - fx.Int32(G2_TAIL_R)
+                pl_t0 = (pl_a > fx.Int32(0)).select(pl_a, fx.Int32(0))
+                pl_end = total_m_blocks + (total_m_blocks - pl_t0)
+                pl_cut = pl_t0
             m_block = claim()
             slot = fx.Int32(1)
-            while m_block < total_m_blocks:
+            while m_block < pl_cut:
                 m_row0 = m_block * fx.Int32(GBM)
                 a_row = a_map_buf[m_row0 // fx.Int32(BM)] * fx.Int32(BM)
                 if const_expr(G2_EARLY):
@@ -1320,6 +1372,11 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                     lds_typed_ptr(fx.Int32(lds_claim_off) + slot * fx.Int32(4), T.i32,
                                   align=4)).ir_value()))
                 slot = fx.Int32(1) - slot
+            if const_expr(G2_TAIL):
+                def _tl_pl(tf):
+                    return tf, a_map_buf[(tf * fx.Int32(GBM)) // fx.Int32(BM)] * fx.Int32(BM), tf
+
+                _g2_tail_loop(m_block, slot, pl_t0, pl_end, 1, _tl_pl)
 
         if const_expr(remote_first):
             # Tickets map remote-source m-blocks first, then local ones.
@@ -1996,52 +2053,13 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                                       align=4)).ir_value())))
                     slot = fx.Int32(1) - slot
                 if const_expr(G2_TAIL):
-                    # Half tickets: own column first (t >= tl_t0 already),
-                    # then neighbour ki: +1, -1, +2, ... Every column has the
-                    # same m-blocks, so tl_t0 / tl_end hold for all. A neighbour
-                    # is only claimed from once its word is in its tail (words
-                    # only grow), so a CTA never takes another column's full
-                    # unit; one claimed past tl_end is dropped like any other.
-                    tl_ki = fx.Int32(0)
-                    tl_col = dyn_n_block
-                    tl_ptr = ticket_ptr
-                    while tl_ki < fx.Int32(G2_TAIL_S + 1):
-                        if tl_ki > fx.Int32(0):
-                            tl_mag = (tl_ki + fx.Int32(1)) // fx.Int32(2)
-                            tl_off = ((tl_ki % fx.Int32(2)) == fx.Int32(1)).select(
-                                tl_mag, fx.Int32(NB_CLAIM) - tl_mag)
-                            tl_c = dyn_n_block + tl_off
-                            tl_col = (tl_c >= fx.Int32(NB_CLAIM)).select(tl_c - fx.Int32(NB_CLAIM), tl_c)
-                            tl_ptr = claim_ptr + fx.Int64(tl_col) * fx.Int64(4)
-                            # Thread 0 claims only if the column is in its tail
-                            # (else parks the end word); one LDS broadcast keeps
-                            # the branch CTA-uniform (claim() pattern).
-                            if tx_i32 == fx.Int32(0):
-                                tl_w = fx.Int32(comm.load_i32_global_system_relaxed(tl_ptr))
-                                tl_got = tl_end // fx.Int32(GS)
-                                if (_gs(tl_w) >= tl_t0) & (_gs(tl_w) < tl_end):
-                                    tl_got = fx.Int32(comm.atomic_add_agent(tl_ptr, fx.Int32(1)))
-                                fx.ptr_store(tl_got, lds_typed_ptr(fx.Int32(lds_claim_off), T.i32, align=4))
-                            fx.barrier()
-                            t = _gs(fx.Int32(rocdl.readfirstlane(T.i32, fx.ptr_load(
-                                lds_typed_ptr(fx.Int32(lds_claim_off), T.i32, align=4)).ir_value())))
-                            fx.barrier()
-                            slot = fx.Int32(1)
-                        while t < tl_end:
-                            tl_h = (t - tl_t0) // fx.Int32(GS)
-                            m_block = tmap(tl_t0 + fx.Int32(GS) * (tl_h // fx.Int32(2)))
-                            m_row0 = m_block * fx.Int32(BM)
-                            a_row = a_map_buf[m_row0 // fx.Int32(32)] * fx.Int32(32) + m_row0 % fx.Int32(32)
-                            unit_bx = ((m_block // fx.Int32(GS) if GS > 1 else m_block) * num_n_blocks
-                                       + tl_col * fx.Int32(NPAIR) + tl_h % fx.Int32(2))
-                            run_unit(unit_bx, m_block, a_row, ticket=t, slot=slot, tptr=tl_ptr,
-                                     n_split=True)
-                            fx.barrier()  # epilog LDS reads vs next A-load; also publishes the slot
-                            t = _gs(fx.Int32(rocdl.readfirstlane(T.i32, fx.ptr_load(
-                                lds_typed_ptr(fx.Int32(lds_claim_off) + slot * fx.Int32(4), T.i32,
-                                              align=4)).ir_value())))
-                            slot = fx.Int32(1) - slot
-                        tl_ki = tl_ki + fx.Int32(1)
+                    def _tl_rf(tf):
+                        tl_mb = tmap(tf)
+                        tl_r0 = tl_mb * fx.Int32(BM)
+                        tl_ar = a_map_buf[tl_r0 // fx.Int32(32)] * fx.Int32(32) + tl_r0 % fx.Int32(32)
+                        return tl_mb, tl_ar, (tl_mb // fx.Int32(GS) if GS > 1 else tl_mb)
+
+                    _g2_tail_loop(t, slot, tl_t0, tl_end, GS, _tl_rf)
 
         # Arrival is published once per kernel, not per row: every token's
         # top-k rows are spread over all experts, so a consumer could not start
