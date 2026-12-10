@@ -46,6 +46,18 @@ Every fixture reports received routes per rank and max/mean load. Zipf draws
 distinct experts per token; hot-rank0 biases rank0's experts by 6.0. The
 rank-mixed-skew generator keeps rank selection balanced and concentrates
 expert load on the first half of the ranks, providing a different control.
+
+--redundant R (EPLB redundant experts, fused path only): the operator gets
+experts + EP*R physical experts, rank r owning [r*(L+R), (r+1)*(L+R)) with
+L = experts/EP; replica weights are copies of their logical expert's. The
+routing is drawn over the logical experts and mapped to physical ids
+(Placement: ring = node-local replicas for eplb/random/hot-rank0; hot0 /
+hot0_eplb for the hot-rank0-rep / hot-rank0-eplb fixtures), one copy per
+(token, slot) by --replica-select. The reference runs MORI + the logical
+experts' weights on phy2log of the physical ids; every check also sends the
+same logical routing to all four replica policies ([REPLICA] lines)::
+
+  --network m4 --redundant 8 --tpr-list 128 --fixtures eplb,random,hot-rank0,hot-rank0-rep
 """
 
 from __future__ import annotations
@@ -80,7 +92,16 @@ FIXTURES = (
     "rank-mixed-skew",
     "zipf-1.0",
     "zipf-1.2",
+    # --redundant only, hot-rank0 routing: rank 0's experts replicated on every
+    # other rank (Placement "hot0"), or the EPLB-rebalanced layout ("hot0_eplb").
+    "hot-rank0-rep",
+    "hot-rank0-eplb",
 )
+# --replica-select policies (logical expert -> one of its physical copies).
+REPLICA_POLICIES = ("rr", "random", "primary", "redundant")
+# Same logical routing, two replica choices: outputs within this relL2 (v2's
+# _REPLICA_RTOL) unless the node-partial FP8 rounding regroups (replica_check).
+REPLICA_RTOL = 1e-2
 
 NETWORKS = {
     "kimi_k3": {
@@ -171,6 +192,22 @@ def parse_args(argv=None):
     p.add_argument("--model-dim", type=int)
     p.add_argument("--inter-dim", type=int)
     p.add_argument("--experts", type=int)
+    p.add_argument(
+        "--redundant",
+        type=int,
+        default=0,
+        help="EPLB redundant experts per rank R: the operator gets experts + world*R "
+        "physical experts (logical experts per rank + R a rank, rank r owns "
+        "[r*(L+R), (r+1)*(L+R))); replicas are weight copies; the reference "
+        "computes the logical experts",
+    )
+    p.add_argument(
+        "--replica-select",
+        choices=REPLICA_POLICIES,
+        default="rr",
+        help="--redundant: physical copy per (token, slot) of the timed routing: rr = "
+        "(token + slot) %% copies, random, primary (home slot), redundant (last copy)",
+    )
     p.add_argument("--topk", type=int)
     p.add_argument("--activation", "--act", choices=("silu", "situv2", "swigluoai"))
     p.add_argument("--situ-beta", type=float, default=1.0)
@@ -324,6 +361,15 @@ def parse_args(argv=None):
     )
     args.timing.discard("none")
     fixtures = split_choices(p, "--fixtures", args.fixtures, FIXTURES)
+    if args.redundant < 0:
+        p.error("--redundant must be >= 0")
+    if args.redundant:
+        if "smallop" in args.paths:
+            p.error("--redundant runs the fused path only (--paths fused)")
+        if fixtures & {"permuted", "file"}:
+            p.error("--redundant takes logical routings: no permuted/file fixture")
+    elif fixtures & {"hot-rank0-rep", "hot-rank0-eplb"}:
+        p.error("the hot-rank0-rep/-eplb fixtures need --redundant")
     # The CCO symmetric memory is pooled and only grows, so the largest window
     # goes first: TPR descending, eplb last within a TPR.
     args.fixtures = sorted(fixtures, key=lambda f: (f == "eplb", f))
@@ -368,6 +414,14 @@ def resolve_network(args):
             net["fmoe_csv"] = "aiter/configs/model_configs/kimik3_a8w4_tuned_fmoe.csv"
     if args.fmoe_csv:
         net["fmoe_csv"] = args.fmoe_csv
+    # --redundant: "experts" is the operator's physical count from here on.
+    net["logical_experts"] = net["experts"]
+    if args.redundant:
+        if net["experts"] % EP_SIZE or args.redundant > net["experts"] // EP_SIZE:
+            raise ValueError(
+                "--redundant needs experts % EP == 0 and R <= logical experts per rank"
+            )
+        net["experts"] += EP_SIZE * args.redundant
     return net
 
 
@@ -400,7 +454,183 @@ def fixture_route(fixture, topk):
         return "file", topk
     if fixture in ("hot-rank0", "rank-mixed-skew", "zipf-1.0", "zipf-1.2"):
         return fixture, topk
+    if fixture in ("hot-rank0-rep", "hot-rank0-eplb"):
+        return "hot-rank0", topk
     return "rank-balanced-hot", topk
+
+
+# --------------------------------------------------------------------------
+# --redundant: physical expert placement and replica selection
+# --------------------------------------------------------------------------
+
+
+class Placement:
+    """Physical layout of EPLB redundant experts (what ATOM's EPLB hands the operator).
+
+    L logical experts, R redundant slots per rank, P = L + world*R physical experts.
+    Rank r owns physical [r*(L/world + R), (r+1)*(L/world + R)) -- the operator's
+    contiguous ``owner = id // LOCAL_EXPERTS``.  Slot s < L/world of rank r holds its
+    home logical expert r*L/world + s (the primary copy); slots L/world.. hold replicas:
+
+    ring  replicas of the first R logical experts of the next rank in the same node
+          (local rank lr+1 mod gpus_per_node): every replicated expert has 2 copies,
+          all on one node, as DeepSeek's hierarchical EPLB keeps replicas inside the
+          node (a token's per-node slot set never changes, so the rail traffic and the
+          node-partial grouping of the combine do not depend on the replica choice).
+          Each rank gives R home experts half its load and takes R halves back, so a
+          balanced logical routing stays balanced.
+    hot0  ranks 1.. hold rank 0's L/world experts round robin (R slots each: with
+          R=8 and 24 experts a rank every one of them has 1 + 15*8/24 = 6 copies);
+          rank 0's own R slots are ring replicas.  For the hot-rank0 routing: the
+          hot experts are copied away, rank 0 keeps its home copies (1/6 of the load).
+    hot0_eplb  what an EPLB rebalance of the hot-rank0 load produces (no home
+          slots): rank 0's L/world hot experts get c copies each, h = c*L/world/world
+          on every rank (largest c that divides evenly and leaves room for the cold
+          experts; M4 EP16 R=8: c=6, h=9), the cold experts fill the other slots
+          round robin over the ranks, spare slots duplicate the next rank's cold experts.
+
+    ``phy2log[p]`` is the logical expert of physical p; ``log2phy[l, :copies[l]]``
+    its physical copies, primary (the home slot, else the lowest id) first.
+    """
+
+    KINDS = ("ring", "hot0", "hot0_eplb")
+
+    def __init__(self, kind, logical, world, redundant, gpus_per_node, device):
+        import torch
+
+        if kind not in self.KINDS:
+            raise ValueError(f"unknown placement {kind!r}")
+        lpr = logical // world
+        if logical % world or not 0 < redundant <= lpr:
+            raise ValueError("placement needs logical % world == 0 and 0 < R <= L/world")
+        self.kind, self.logical, self.world = kind, logical, world
+        self.lpr, self.redundant, self.ppr = lpr, redundant, lpr + redundant
+        self.physical = world * self.ppr
+        self.gpus_per_node = gpus_per_node
+        if kind == "hot0_eplb":
+            phy2log = self._hot_eplb()
+        else:
+            phy2log = []
+            for r in range(world):
+                node, local = divmod(r, gpus_per_node)
+                if kind == "hot0" and r > 0:
+                    extra = [((r - 1) * redundant + s) % lpr for s in range(redundant)]
+                else:
+                    q = node * gpus_per_node + (local + 1) % gpus_per_node
+                    extra = [q * lpr + s for s in range(redundant)]
+                phy2log += list(range(r * lpr, (r + 1) * lpr)) + extra
+        copies = [[] for _ in range(logical)]
+        for p, l in enumerate(phy2log):
+            copies[l].append(p)
+        for l, c in enumerate(copies):
+            if not c:
+                raise AssertionError(f"logical expert {l} has no physical copy")
+            home = (l // lpr) * self.ppr + l % lpr
+            first = home if home in c else c[0]
+            c.remove(first)
+            copies[l] = [first] + c
+        width = max(len(c) for c in copies)
+        self.phy2log_list = phy2log
+        self.phy2log = torch.tensor(phy2log, dtype=torch.int64, device=device)
+        self.copies = torch.tensor([len(c) for c in copies], dtype=torch.int64, device=device)
+        self.log2phy = torch.tensor(
+            [c + [-1] * (width - len(c)) for c in copies], dtype=torch.int64, device=device
+        )
+
+    def _hot_eplb(self):
+        lpr, ppr, world = self.lpr, self.ppr, self.world
+        cold = list(range(lpr, self.logical))
+        cold_min = -(-len(cold) // world)
+        c = next(
+            (
+                c
+                for c in range(world, 0, -1)
+                if lpr * c % world == 0 and lpr * c // world <= ppr - cold_min
+            ),
+            None,
+        )
+        if c is None:
+            raise ValueError("hot0_eplb: no even hot-copy count fits")
+        h = lpr * c // world
+        self.hot_copies = c
+        cold_of = [cold[r::world] for r in range(world)]
+        phy2log = []
+        for r in range(world):
+            hot = [(h * r + i) % lpr for i in range(h)]
+            mine = list(cold_of[r])
+            spare = (x for x in cold_of[(r + 1) % world] if x not in mine)
+            while len(hot) + len(mine) < ppr:
+                mine.append(next(spare))
+            phy2log += hot + mine
+        return phy2log
+
+    def rank_logical(self, rank):
+        """Logical expert of each of the rank's physical weight slots."""
+        return self.phy2log_list[rank * self.ppr : (rank + 1) * self.ppr]
+
+    def to_logical(self, ids):
+        import torch
+
+        logical = self.phy2log[ids.clamp_min(0).long()]
+        return torch.where(ids >= 0, logical, ids.long()).to(ids.dtype)
+
+    def to_physical(self, ids, policy, *, seed=0):
+        """Logical top-k ids [tokens, topk] -> physical ids; -1 stays -1."""
+        import torch
+
+        valid = ids >= 0
+        logical = ids.clamp_min(0).long()
+        count = self.copies[logical]
+        if policy == "primary":
+            pick = torch.zeros_like(count)
+        elif policy == "redundant":
+            pick = count - 1
+        elif policy == "rr":
+            token = torch.arange(ids.shape[0], device=ids.device)[:, None]
+            slot = torch.arange(ids.shape[1], device=ids.device)[None, :]
+            pick = (token + slot) % count
+        elif policy == "random":
+            gen = torch.Generator(device=ids.device).manual_seed(seed)
+            draw = torch.randint(
+                0, 1 << 30, ids.shape, generator=gen, device=ids.device
+            )
+            pick = draw % count
+        else:
+            raise ValueError(f"unknown replica policy {policy!r}")
+        physical = self.log2phy[logical, pick]
+        return torch.where(valid, physical, ids.long()).to(ids.dtype)
+
+    def describe(self):
+        counts = self.copies.cpu().tolist()
+        hist = {}
+        for c in counts:
+            hist[c] = hist.get(c, 0) + 1
+        return {
+            "kind": self.kind,
+            "logical": self.logical,
+            "physical": self.physical,
+            "redundant_per_rank": self.redundant,
+            "experts_per_rank": self.ppr,
+            "copies_histogram": {str(k): v for k, v in sorted(hist.items())},
+            **({"hot_copies": self.hot_copies} if self.kind == "hot0_eplb" else {}),
+        }
+
+
+class LogicalView:
+    """The reference's view of a physical case: logical expert ids (phy2log of the
+    candidate's current physical ids, so checks that rewrite them stay paired),
+    the rank's home logical experts' weights and mask; the rest is shared."""
+
+    def __init__(self, shared, placement, weights, mask):
+        self._shared, self._placement = shared, placement
+        self.prepared_weights, self.local_expert_mask = weights, mask
+
+    def __getattr__(self, name):
+        return getattr(self._shared, name)
+
+    @property
+    def topk_ids(self):
+        return self._placement.to_logical(self._shared.topk_ids)
 
 
 # --------------------------------------------------------------------------
@@ -463,6 +693,9 @@ class SharedInputs:
     local_expert_mask: torch.Tensor
     input_rows: int | None = None
     route_metadata: dict | None = None
+    # --redundant: the logical routing topk_ids was mapped from, and the placement.
+    logical_ids: torch.Tensor | None = None
+    placement: Placement | None = None
 
 
 # --------------------------------------------------------------------------
@@ -871,6 +1104,40 @@ def prepare_weights(shape, rank, device, *, seed, gate_up_w1=False):
     del w2
     torch.cuda.empty_cache()
     return Weights(*MegaMoEInternode.prepare_weights(w1q, w1s, w2q, w2s), w1g, w1gs)
+
+
+def prepare_expert_weights(shape, logical_experts, device, *, seed):
+    """--redundant: FP4 w1/w2 of the listed logical experts, slot i = expert
+    logical_experts[i].  Every expert draws from its own generator, so a replica
+    is a bit-exact copy of its home expert on any rank (the 1x32 quantization is
+    row-local), and the reference's logical weights are the same values."""
+    import torch
+
+    from aiter.ops.flydsl.kernels.mega_moe_internode import MegaMoEInternode
+    from aiter.ops.quant import per_1x32_f4_quant
+
+    gens = [
+        torch.Generator(device=device).manual_seed(190_000 + 7919 * (1 + e) + seed - 1234)
+        for e in logical_experts
+    ]
+
+    def draw(rows, cols, scale):
+        w = torch.empty(
+            (len(gens), rows, cols), dtype=torch.bfloat16, device=device
+        )
+        for i, g in enumerate(gens):
+            w[i].normal_(generator=g)
+        return w.mul_(scale)
+
+    w1 = draw(2 * shape.inter, shape.hidden, shape.hidden**-0.25)
+    w1q, w1s = per_1x32_f4_quant(w1, shuffle=False)
+    del w1
+    torch.cuda.empty_cache()
+    w2 = draw(shape.hidden, shape.inter, shape.inter**-0.25)
+    w2q, w2s = per_1x32_f4_quant(w2, shuffle=False)
+    del w2
+    torch.cuda.empty_cache()
+    return Weights(*MegaMoEInternode.prepare_weights(w1q, w1s, w2q, w2s))
 
 
 def coalesce_reference_routes(ids, weights, *, experts_per_rank, num_experts):
@@ -1754,13 +2021,18 @@ class Runner:
         self._smallop_paths = []
         # Weights depend on the shape only: prepare them once for every case.
         smallop_a8w4 = "smallop" in args.paths and net["smallop_quant"] == "a8w4"
-        self.weights = prepare_weights(
-            self.shape(1),
-            self.rank,
-            self.device,
-            seed=args.seed,
-            gate_up_w1=smallop_a8w4,
-        )
+        # --redundant: per-placement physical weights and the logical reference
+        # weights, built on first use (redundant_setup).
+        self._redundant = {}
+        self.weights = None
+        if not args.redundant:
+            self.weights = prepare_weights(
+                self.shape(1),
+                self.rank,
+                self.device,
+                seed=args.seed,
+                gate_up_w1=smallop_a8w4,
+            )
         # The a8w4 small-op runs the operator's own weight values: gate/up
         # interleaved w1, and the A16W4 w2 both paths read.
         w = self.weights
@@ -1770,6 +2042,52 @@ class Runner:
             else None
         )
         self.results = []
+
+    def redundant_setup(self, fixture):
+        """--redundant: (placement, physical weights, logical weights, logical mask)."""
+        import dataclasses
+
+        torch, net, args = self.torch, self.net, self.args
+        kind = {"hot-rank0-rep": "hot0", "hot-rank0-eplb": "hot0_eplb"}.get(
+            fixture, "ring"
+        )
+        if kind not in self._redundant:
+            placement = Placement(
+                kind,
+                net["logical_experts"],
+                EP_SIZE,
+                args.redundant,
+                GPUS_PER_NODE,
+                self.device,
+            )
+            if placement.physical != net["experts"]:
+                raise AssertionError("placement and network disagree on experts")
+            shape = self.shape(1)
+            logical_shape = dataclasses.replace(shape, experts=net["logical_experts"])
+            if "logical" not in self._redundant:
+                lpr = logical_shape.local_experts
+                mask = torch.zeros(
+                    logical_shape.experts, dtype=torch.int32, device=self.device
+                )
+                mask[self.rank * lpr : (self.rank + 1) * lpr] = 1
+                self._redundant["logical"] = (
+                    prepare_expert_weights(
+                        shape,
+                        list(range(self.rank * lpr, (self.rank + 1) * lpr)),
+                        self.device,
+                        seed=args.seed,
+                    ),
+                    mask,
+                )
+            self._redundant[kind] = (
+                placement,
+                prepare_expert_weights(
+                    shape, placement.rank_logical(self.rank), self.device, seed=args.seed
+                ),
+            )
+            self.log(f"[REDUNDANT] placement {json.dumps(placement.describe())}")
+        placement, weights = self._redundant[kind]
+        return placement, weights, *self._redundant["logical"]
 
     def shape(self, tpr):
         net = self.net
@@ -1841,6 +2159,15 @@ class Runner:
             ).cpu()
             self.dist.all_reduce(counts)
             per_rank = counts.view(EP_SIZE, epr)
+            if shared.placement is not None:
+                # A balanced logical routing on the ring placement: every rank
+                # gives R home experts' halves away and takes R halves back.
+                totals = per_rank.sum(1).float()
+                if float(totals.max() / totals.mean()) > 1.10:
+                    raise AssertionError(
+                        f"eplb physical routes not balanced: {totals.tolist()}"
+                    )
+                return
             padded = (per_rank + 31) // 32 * 32
             if (
                 len(set(per_rank.sum(1).tolist())) != 1
@@ -1855,16 +2182,59 @@ class Runner:
         args, net = self.args, self.net
         shape = self.shape(tpr)
         route, cap = fixture_route(fixture, shape.topk)
-        shared = shared_inputs(
-            shape,
-            self.rank,
-            self.device,
-            route_pattern=route,
-            seed=args.seed,
-            prepared_weights=self.weights,
-        )
-        self.check_routes(shape, shared, fixture, cap)
         rec = {"tpr": tpr, "fixture": fixture}
+        ref_shared = None
+        if args.redundant:
+            import dataclasses
+
+            # The routing is drawn over the logical experts, then each (token,
+            # slot) picks one physical copy; the reference sees logical ids.
+            placement, phys_w, logical_w, logical_mask = self.redundant_setup(fixture)
+            logical_shape = dataclasses.replace(shape, experts=net["logical_experts"])
+            shared = shared_inputs(
+                logical_shape,
+                self.rank,
+                self.device,
+                route_pattern=route,
+                seed=args.seed,
+                prepared_weights=phys_w,
+            )
+            shared.logical_ids = shared.topk_ids
+            shared.placement = placement
+            shared.topk_ids = placement.to_physical(
+                shared.logical_ids, args.replica_select, seed=args.seed + 7 + self.rank
+            ).contiguous()
+            mask = self.torch.zeros(
+                shape.experts, dtype=self.torch.int32, device=self.device
+            )
+            mask[self.rank * shape.local_experts : (self.rank + 1) * shape.local_experts] = 1
+            shared.local_expert_mask = mask
+            ref_shared = LogicalView(shared, placement, logical_w, logical_mask)
+            # A token may now send two slots to one rank (a replica next to
+            # another slot's home rank); the operator takes up to topk.
+            cap = shape.topk
+            lv = shared.logical_ids[shared.logical_ids >= 0].long()
+            logical_recv = self.torch.bincount(
+                lv // logical_shape.local_experts, minlength=EP_SIZE
+            ).cpu()
+            self.dist.all_reduce(logical_recv)
+            lmean = float(logical_recv.sum()) / EP_SIZE
+            rec["redundant"] = {
+                **placement.describe(),
+                "replica_select": args.replica_select,
+                "logical_routes_per_rank": logical_recv.tolist(),
+                "logical_max_mean": float(logical_recv.max()) / lmean if lmean else 0.0,
+            }
+        else:
+            shared = shared_inputs(
+                shape,
+                self.rank,
+                self.device,
+                route_pattern=route,
+                seed=args.seed,
+                prepared_weights=self.weights,
+            )
+        self.check_routes(shape, shared, fixture, cap)
         valid_ids = shared.topk_ids[shared.topk_ids >= 0].long()
         received = self.torch.bincount(
             valid_ids // shape.local_experts, minlength=EP_SIZE
@@ -1884,8 +2254,8 @@ class Runner:
         ):
             reference = self.make_smallop(
                 args.fused_quant if "fused" in args.paths else "a4w4",
-                shape,
-                shared,
+                logical_shape if ref_shared is not None else shape,
+                ref_shared if ref_shared is not None else shared,
                 self.rank,
                 swiglu_limit=net["swiglu_limit"],
                 separated_weights=True,
@@ -2072,6 +2442,10 @@ class Runner:
             torch.cuda.synchronize(device)
             if do_check:
                 checks.append(self.rel_l2("eager_vs_mori", expected, eager, thr))
+                if shared.placement is not None:
+                    res["replica"] = self.replica_check(
+                        op, shared, expected, eager, tokens, checks
+                    )
             graph, out = capture_graph(torch, dist, call, device)
             self.log("[FUSED_CHECK] graph captured")
 
@@ -2138,6 +2512,72 @@ class Runner:
             if not reuse_op:
                 op.close()
         return res
+
+    def replica_check(self, op, shared, expected, eager, tokens, checks):
+        """--redundant: the same logical routing sent to every replica policy.
+
+        Each output is checked against the logical reference (--rel-l2-threshold)
+        and against the timed policy's output (``eager``): within 1e-2 (REPLICA_RTOL)
+        unless the policy moves some (token, slot) to another node AND the node
+        partials cross the rail in FP8 (comm_quant fp8 quantizes each node's partial
+        sum, so regrouping slots across nodes changes the rounding; then only the
+        reference threshold applies).  ``bitwise`` = identical on every rank.
+        """
+        torch, args = self.torch, self.args
+        placement = shared.placement
+        node_size = placement.ppr * GPUS_PER_NODE
+        base_ids = shared.topk_ids.clone()
+        base_node = torch.where(base_ids >= 0, base_ids.long() // node_size, -1)[:tokens]
+        out = {}
+        try:
+            for policy in REPLICA_POLICIES:
+                ids = placement.to_physical(
+                    shared.logical_ids, policy, seed=args.seed + 7 + self.rank
+                )
+                shared.topk_ids.copy_(ids)
+                got = op.forward(
+                    shared.x[:tokens], shared.route_weights[:tokens], shared.topk_ids[:tokens]
+                ).clone()
+                torch.cuda.synchronize(self.device)
+                node = torch.where(ids >= 0, ids.long() // node_size, -1)[:tokens]
+                moved = torch.tensor(
+                    [int((ids != base_ids)[:tokens].sum()), int((node != base_node).sum())],
+                    dtype=torch.int64,
+                )
+                self.dist.all_reduce(moved)
+                regrouped = bool(moved[1]) and args.comm_quant == "fp8"
+                ref = self.rel_l2(f"replica_{policy}_vs_ref", expected, got,
+                                  args.rel_l2_threshold)
+                pair = self.rel_l2(
+                    f"replica_{policy}_vs_{args.replica_select}",
+                    eager,
+                    got,
+                    args.rel_l2_threshold if regrouped else REPLICA_RTOL,
+                )
+                same = torch.tensor(
+                    int(torch.equal(got.view(torch.int16), eager.view(torch.int16))),
+                    dtype=torch.int64,
+                )
+                self.dist.all_reduce(same, op=self.dist.ReduceOp.MIN)
+                checks += [ref, pair]
+                out[policy] = {
+                    "rel_l2_ref": ref["rel_l2"],
+                    "rel_l2_vs_timed": pair["rel_l2"],
+                    "pair_threshold": pair["threshold"],
+                    "bitwise_vs_timed": bool(same.item()),
+                    "slots_moved": int(moved[0]),
+                    "slots_changed_node": int(moved[1]),
+                }
+                self.log(
+                    f"[REPLICA] {policy:<9} vs_ref={ref['rel_l2']:.4g} "
+                    f"vs_{args.replica_select}={pair['rel_l2']:.3g} "
+                    f"bitwise={bool(same.item())} slots_moved={int(moved[0])} "
+                    f"changed_node={int(moved[1])} "
+                    f"{'PASS' if ref['ok'] and pair['ok'] else 'FAIL'}"
+                )
+        finally:
+            shared.topk_ids.copy_(base_ids)
+        return out
 
     def out_hash(self, label, tensor):
         """MEGAMOE_TEST_OUT_HASH=1: md5 over every rank's output bytes, so two
@@ -2489,6 +2929,15 @@ def print_case(net, args, rec):
             f"  receive   routes/rank={load['routes_per_rank']} "
             f"max/mean={load['max_mean']:.3f}"
         )
+    red = rec.get("redundant")
+    if red:
+        p(
+            f"  redundant placement={red['kind']} R={red['redundant_per_rank']} "
+            f"physical={red['physical']} ({red['experts_per_rank']}/rank) "
+            f"copies={red['copies_histogram']} select={red['replica_select']} | "
+            f"logical routes/rank={red['logical_routes_per_rank']} "
+            f"max/mean={red['logical_max_mean']:.3f}"
+        )
     failed = False
     if fused:
         t1, t2 = fused["stage1_tile"], fused["stage2_tile"]
@@ -2656,7 +3105,8 @@ def main(argv=None):
         f"[CONFIG] network={args.network} shape={net} tpr={args.tprs} "
         f"fixtures={args.fixtures} paths={sorted(args.paths)} "
         f"timing={sorted(args.timing) or 'none'} check={args.check} "
-        f"comm_quant={args.comm_quant} set={args.env_set}"
+        f"comm_quant={args.comm_quant} set={args.env_set} "
+        f"redundant={args.redundant} replica_select={args.replica_select}"
     )
     try:
         failed = runner.run()
