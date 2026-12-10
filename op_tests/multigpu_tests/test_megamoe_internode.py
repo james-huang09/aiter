@@ -2245,6 +2245,16 @@ class Runner:
             "routes_per_rank": received.tolist(),
             "max_mean": float(received.max()) / mean_load if mean_load else 0.0,
         }
+        # GEMM work per rank: experts with rows (each reads its whole W1/W2)
+        # and their 32-row arena tiles.
+        per_expert = self.torch.bincount(valid_ids, minlength=shape.experts).cpu()
+        self.dist.all_reduce(per_expert)
+        per_expert = per_expert.view(EP_SIZE, shape.local_experts)
+        rec["expert_load"] = {
+            "active_experts": (per_expert > 0).sum(1).tolist(),
+            "tiles32": ((per_expert + 31) // 32).sum(1).tolist(),
+            "max_expert_rows": per_expert.max(1).values.tolist(),
+        }
         if shared.route_metadata is not None:
             rec["route_ranks"] = self.gather(shared.route_metadata)
         quant = net["smallop_quant"]
@@ -2928,6 +2938,13 @@ def print_case(net, args, rec):
         p(
             f"  receive   routes/rank={load['routes_per_rank']} "
             f"max/mean={load['max_mean']:.3f}"
+        )
+    el = rec.get("expert_load")
+    if el:
+        span = lambda v: f"{min(v)}..{max(v)} (mean {sum(v) / len(v):.1f})"
+        p(
+            f"  experts   with rows/rank {span(el['active_experts'])}  32-row tiles/rank "
+            f"{span(el['tiles32'])}  max rows of one expert {max(el['max_expert_rows'])}"
         )
     red = rec.get("redundant")
     if red:
