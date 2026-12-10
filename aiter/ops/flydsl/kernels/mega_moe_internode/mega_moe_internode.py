@@ -61,8 +61,8 @@ from .mega_moe_internode_config import (
     select_gemm2_bm,
     select_gemm2_bn,
     select_gemm2_grid,
-    select_fanout_batch_cap,
     select_gemm2_tail,
+    select_gemm2_w2_nt,
     select_p1dyn,
     select_pad_skip,
     select_sdma_chunk_tiles,
@@ -401,12 +401,20 @@ class MegaMoEInternode:
             self._s2_tuned, tile_group=int(self._s1_tile["tile_group"]),
             remote_first=remote_first, sdma=self._stage2_sdma)
         self._gemm2_bk, _ = select_gemm2_bk(self._s2_tuned)
-        # One PAD_SKIP decision for both kernels (Stage1 writes the tags Stage2 strips).
+        # Layout-derived compile-time decisions (mega_moe_internode_config):
+        # one PAD_SKIP decision for both kernels (Stage1 writes the tags Stage2
+        # strips), G2_TAIL (off with pad_skip: the tail loop does not read the
+        # tags), W2 non-temporal, and the dynamic part-1 reduce.
         self._pad_skip = select_pad_skip(
-            self._s2_tuned, tile_group=int(self._s1_tile["tile_group"]), split_local=remote_first,
+            tile_group=int(self._s1_tile["tile_group"]), split_local=remote_first,
             gemm2_bm=self._gemm2_bm)
-        self._p1dyn, _ = select_p1dyn(self._s2_tuned, split_local=remote_first,
-                                      sdma=self._stage2_sdma)
+        self._g2_tail = select_gemm2_tail(
+            gemm2_bm=self._gemm2_bm, gemm2_bn=self._gemm2_bn,
+            sdma=self._stage2_sdma, pad_skip=self._pad_skip)
+        self._w2_nt = select_gemm2_w2_nt(
+            mtpr=self.mtpr, topk=self.topk, local_experts=self.epr,
+            remote_first=remote_first, gemm2_bm=self._gemm2_bm)
+        self._p1dyn = select_p1dyn(split_local=remote_first, sdma=self._stage2_sdma)
         # Without a table row: one chunk per rail queue.
         # Capped at 512 (the TPR 4096 value): k2 unrolls one ready store per chunk
         # token, so mtpr > 4096 adds chunks instead of widening them.
@@ -455,7 +463,6 @@ class MegaMoEInternode:
                 situ_linear_beta=self.situ_linear_beta,
                 group_ready=True,
                 pad_skip=self._pad_skip,
-                fanout_batch_cap=select_fanout_batch_cap(self.mtpr),
                 buffer_regions=self._buffer_regions,
                 **self._transport_compile,
             )
@@ -926,11 +933,8 @@ class MegaMoEInternode:
             "gemm2_bm": self._gemm2_bm,
             "gemm2_bk": self._gemm2_bk,
             "pad_skip": self._pad_skip,
-            # One host decision (tune row + shape), a constexpr of the builder.
-            # Off with pad_skip: the tail loop does not read PAD_SKIP tags.
-            "g2_tail": select_gemm2_tail(
-                self._s2_tuned, gemm2_bm=self._gemm2_bm, gemm2_bn=self._gemm2_bn,
-                sdma=self._stage2_sdma, pad_skip=self._pad_skip)[0],
+            "g2_tail": self._g2_tail,
+            "w2_nt": self._w2_nt,
             "buffer_regions": self._buffer_regions,
             "group_sync_tail": self._stage1.group_sync_tail,
         }

@@ -38,10 +38,16 @@ Stage2 parameters:
   (the 8-wave kernel1 runs n_block pairs).
 * ``gemm2_bk``: GEMM2 K tile; 0 or empty selects 256 (one E8M0 word per K tile).
 * ``gemm2_cu``: persistent grid; 0 uses the operator's worker_blocks.
-* ``gemm2_tail``: GEMM2 last-round half units (see select_gemm2_tail):
-  0 = built-in rule (on at gemm2_bm >= 96), 1 = on, -1 = off.
 * ``return_chunk_tokens``: token granularity of rail chunks/readiness signals.
 * ``intra_comm``: xgmi or sdma; SDMA requires the fused remote-first split path.
+
+Derived, not tuned (no column, no environment variable): the operator computes
+these from the row's layout and the shape and passes them to the kernel
+builders as compile-time parameters (they appear in the kernel names):
+PAD_SKIP (select_pad_skip), G2_TAIL (select_gemm2_tail), P1DYN (select_p1dyn),
+GEMM2 W2 non-temporal (select_gemm2_w2_nt), GEMM2 A look-ahead
+(select_gemm2_a_look) and the rail dispatch chunks (layout
+dispatch_ready_chunks_for).
 
 ``us`` is informational and never affects selection. Measured rows record
 full-forward GPU event latency for their quant, including quantization and communication,
@@ -352,9 +358,6 @@ STAGE2_SDMA_SEND_ROWS_PER_ROUTE = 2
 # token-completion order (tokens whose rows are all in are reduced between
 # GEMM2 units and sent CHUNK at a time), not per token range at the end.
 STAGE2_TOKEN_READY = True
-# Stage1 fanout batch cap (select_fanout_batch_cap): size each fanout batch to
-# the tokens one fanout CTA holds. M4 EP16 eplb t64/t96 -5 us, flat t128.
-FANOUT_BATCH_CAP = True
 
 
 def _validate_stage2(row: dict, where: str) -> None:
@@ -375,12 +378,6 @@ def _validate_stage2(row: dict, where: str) -> None:
     bk = row["gemm2_bk"]
     if bk and bk not in GEMM2_BKS:
         raise ValueError(f"{where}: gemm2_bk must be one of {GEMM2_BKS} (got {bk})")
-    tail = row["gemm2_tail"]
-    if tail not in (-1, 0, 1):
-        raise ValueError(f"{where}: gemm2_tail must be -1, 0 or 1 (got {tail})")
-    psk = row.get("pad_skip", -1)
-    if psk not in (-1, 0, 1):
-        raise ValueError(f"{where}: pad_skip must be -1 (auto), 0 or 1 (got {psk})")
     comm = row["intra_comm"]
     if comm and comm not in STAGE2_INTRA_COMMS:
         raise ValueError(
@@ -404,10 +401,7 @@ TUNE_TABLE = _TuneTable(
         ("fanout_ctas_per_dest", 0),
         ("gemm2_bm", 0),
         ("gemm2_bk", 0),
-        ("gemm2_tail", 0),
         ("intra_comm", ""),
-        # -1 = select_pad_skip's rule
-        ("pad_skip", -1),
     ),
 )
 
@@ -499,111 +493,79 @@ def select_gemm2_bm(
     return bm, "table"
 
 
-# G2_TAIL built-in rule: on from this GEMM2 M tile up. M4 EP16 A/B (g2tail_1210e,
+# G2_TAIL rule: on from this GEMM2 M tile up. M4 EP16 A/B (g2tail_1210e,
 # x2): BM96 (t512/t1024) -5.8/-4.3 us, BM32/BM64 (t64-256, TPR96) +5..+10 us
 # (a half unit costs more than half a BM32/64 unit: per-step W2 latency).
 GEMM2_TAIL_MIN_BM = 96
 
 
-def select_gemm2_tail(
-    tuned: dict | None, *, gemm2_bm: int, gemm2_bn: int, sdma: bool, pad_skip: bool = False
-) -> tuple[bool, str]:
-    """G2_TAIL for one operator and its source (table > rule > env A/B override).
+def select_gemm2_tail(*, gemm2_bm: int, gemm2_bn: int, sdma: bool, pad_skip: bool) -> bool:
+    """G2_TAIL (stage2 ``g2_tail=``), from the layout.
 
     The last tail units of every GEMM2 column run as half units (one n_block
     over all 8 waves, bitwise the paired results) and a CTA whose column is
-    done takes neighbour columns' tail halves (stage2 ``g2_tail=``). Needs
-    gemm2_bn 128 and the xGMI G2_EARLY path; off next to SDMA / token_ready and
-    the G2_HEAD/FAST/STEAL/1LOOP switches. ``MEGAMOE_INTERNODE_G2_TAIL=0/1``
-    overrides the table and rule (A/B only). Off with ``pad_skip`` (select_pad_skip):
-    the tail loop resolves units without the PAD_SKIP tile tags; an explicit
-    table/env 1 there raises.
+    done takes neighbour columns' tail halves. On with gemm2_bn 128, the xGMI
+    pipelined GEMM2 (no SDMA, gemm2_bm < 128: BM128 has no G2_EARLY) and
+    96 <= gemm2_bm (a half unit pays off only for a 96-row body). Off with
+    ``pad_skip``: a tag-aware tail loop (dyn_ab, 12-10) cost +18..+28 us at M4
+    64/128 eplb and was flat at 512.
     """
-    # BM128 has no G2_PIPE, hence no G2_EARLY, and the tail loop needs G2_EARLY.
-    if int(gemm2_bn) != 128 or sdma or int(gemm2_bm) >= 128:
-        return False, "unsupported"
-    if pad_skip:
-        if (int((tuned or {}).get("gemm2_tail", 0)) > 0
-                or os.environ.get("MEGAMOE_INTERNODE_G2_TAIL", "auto") == "1"):
-            raise ValueError("gemm2_tail=1 does not support pad_skip (set pad_skip=0 in the row)")
-        return False, "pad_skip"
-
-    def _on(name, off="0"):
-        return os.environ.get(f"MEGAMOE_INTERNODE_{name}", "auto") not in ("", "auto", off)
-
-    if any(_on(n) for n in ("G2_HEAD", "G2_FAST", "G2_STEAL", "G2_1LOOP")) or (
-        os.environ.get("MEGAMOE_INTERNODE_G2_EARLY", "1") == "0"
-    ):
-        return False, "conflict"
-    v = os.environ.get("MEGAMOE_INTERNODE_G2_TAIL", "auto")
-    if v not in ("", "auto"):
-        return v != "0", "env"
-    t = int((tuned or {}).get("gemm2_tail", 0))
-    if t:
-        return t > 0, "table"
-    return int(gemm2_bm) >= GEMM2_TAIL_MIN_BM, "default"
+    return (int(gemm2_bn) == 128 and not sdma and not pad_skip
+            and GEMM2_TAIL_MIN_BM <= int(gemm2_bm) < 128)
 
 
-def select_pad_skip(tuned: dict | None, *, tile_group: int, split_local: bool,
-                    gemm2_bm: int) -> bool:
-    """PAD_SKIP for one operator: Stage1 tags tile_src_of_dst / ready-queue
-    entries with each tile group's real 32-row tile count and Stage2 strips the
-    tag, so both kernels take this one decision (``pad_skip=``).
+def select_pad_skip(*, tile_group: int, split_local: bool, gemm2_bm: int) -> bool:
+    """PAD_SKIP for one operator, from the layout: Stage1 tags tile_src_of_dst /
+    ready-queue entries with each tile group's real 32-row tile count and Stage2
+    strips the tag, so both kernels take this one decision (``pad_skip=``).
 
-    Applies on the unsplit path with tile_group > 1 and the pipelined GEMM2
-    (gemm2_bm != 128). The rule turns it on at tile_group 2 and 3 only: at
-    tile_group 4 the extra BM32 bodies spill (compile-only ISA, DSv4.1/K3
-    a4w4/a8w4: VGPR spills 1-6 -> 4-40). The table row's ``pad_skip`` column
-    overrides the rule (0 off, 1 on, e.g. a G4 row that measured better). It stays off next to
-    the kernel switches it does not support (G1_NEXT, G2_HEAD/FAST/STEAL,
-    G2_EARLY=0); an explicit 1 there or on an inapplicable row raises.
+    On the unsplit path with tile_group 2 or 3 and the pipelined GEMM2
+    (gemm2_bm != 128) every launch decides per tile group from its actual
+    counts (no real row: skipped; one real tile: BM32 body; otherwise the
+    tile_group body). Off at tile_group 4 (the extra BM32 bodies spill: VGPR
+    spills 1-6 -> 4-40, xm_isa1).
     """
-    want = int((tuned or {}).get("pad_skip", -1))
-    if want == 0:
-        return False
-    applies = int(tile_group) > 1 and not split_local and int(gemm2_bm) != 128
-    rule = int(tile_group) in (2, 3)
-
-    def _on(name):
-        return os.environ.get(f"MEGAMOE_INTERNODE_{name}", "auto") not in ("", "auto", "0")
-
-    conflicts = [n for n in ("G1_NEXT", "G2_HEAD", "G2_FAST", "G2_STEAL") if _on(n)]
-    if os.environ.get("MEGAMOE_INTERNODE_G2_EARLY", "1") == "0":
-        conflicts.append("G2_EARLY=0")
-    if want == 1 and (not applies or conflicts):
-        raise ValueError(
-            f"pad_skip=1 needs tile_group > 1, split_local 0 and gemm2_bm != 128 "
-            f"(got {tile_group}, {int(split_local)}, {gemm2_bm}) without {conflicts}")
-    return applies and not conflicts and (want == 1 or rule)
+    return int(tile_group) in (2, 3) and not split_local and int(gemm2_bm) != 128
 
 
-def select_fanout_batch_cap(mtpr: int) -> bool:
-    """Stage1 fanout batch sized to the tokens one fanout CTA can hold
-    (``fanout_batch_cap``; see stage1 GB_CAP)."""
-    return FANOUT_BATCH_CAP
-
-
-# Default slice size (CTA steps per claim) of the dynamic part-1 reduce.
+# Slice size (CTA steps per claim) of the dynamic part-1 reduce.
 P1DYN_DEFAULT = 2
 
 
-def select_p1dyn(tuned: dict | None, *, split_local: bool, sdma: bool = False) -> tuple[int, str]:
+def select_p1dyn(*, split_local: bool, sdma: bool = False) -> int:
     """Dynamic part-1 reduce claim (Stage2 ``p1dyn=``): slice size K in CTA steps,
     0 = static per-CTA shares. Part 1 (remote-plane reduce + rail post between the
-    remote and local GEMM2 halves) exists only on the split_local path, so it is
-    off elsewhere. Not with the SDMA stage2 (intra_comm=sdma: part 1 reads the
-    copy-engine rows through inv; never measured with P1DYN). Source: table
-    field ``p1dyn`` > built-in default.
-    ``MEGAMOE_INTERNODE_P1DYN=K`` overrides it (A/B only).
+    remote and local GEMM2 halves) exists only on the split_local path; not with
+    the SDMA stage2 (part 1 reads the copy-engine rows through inv; never
+    measured). The claim is dynamic, so it is on wherever part 1 exists.
     """
     if not split_local or sdma:
-        return 0, "n/a"
-    v = os.environ.get("MEGAMOE_INTERNODE_P1DYN", "")
-    if v not in ("", "auto"):
-        return max(0, int(v)), "env"
-    if tuned and str(tuned.get("p1dyn", "")).strip() not in ("", "None"):
-        return max(0, int(tuned["p1dyn"])), "table"
-    return P1DYN_DEFAULT, "default"
+        return 0
+    return P1DYN_DEFAULT
+
+
+def select_gemm2_w2_nt(*, mtpr: int, topk: int, local_experts: int, remote_first: bool,
+                       gemm2_bm: int) -> bool:
+    """GEMM2 W2 loads non-temporal (stage2 ``w2_nt=``), from the shape: an
+    expert's balanced rows (per Stage1 plane with remote-first) mostly fit one
+    GEMM2 m-block, so its W2 slice is read once. Pipelined GEMM2 only
+    (gemm2_bm != 128). M4 EP16 A/B (g2k_1210a): 64/128 without NT +11..+14 us,
+    >= 256 with NT +13..+50 us.
+    """
+    rows_unit = int(mtpr) * int(topk) / max(1, int(local_experts)) / (2 if remote_first else 1)
+    return int(gemm2_bm) != 128 and 1.5 * rows_unit <= int(gemm2_bm)
+
+
+# GEMM2 A look-ahead from this body M tile up.
+GEMM2_ALOOK_MIN_BM = 64
+
+
+def select_gemm2_a_look(gemm2_bm: int) -> int:
+    """GEMM2 K loop A-fragment look-ahead of one body M tile (gemm2_pipe
+    ``a_look``). A/B g2k_1210b (M4 EP16): 2 from BM64 up (without it BM64/96
+    spill in the K loop; BM64 @t256 -6.6%, BM96 @t512/1024 -1..-2%), 0 at BM32
+    (flat)."""
+    return 2 if int(gemm2_bm) >= GEMM2_ALOOK_MIN_BM else 0
 
 
 def select_gemm2_grid(tuned: dict | None) -> tuple[int, str]:

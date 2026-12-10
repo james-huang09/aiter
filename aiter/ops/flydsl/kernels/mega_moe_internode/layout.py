@@ -34,51 +34,40 @@ reduction; its default path applies to both local and remote source planes.
 
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass
 
 import torch
 
 
-def dispatch_ready_chunks(max_tokens: int, num_qp: int) -> int:
-    """DCH: number of rail dispatch chunks with their own ready words.
+# DCH rule (A/B crit_ab1/ab2/ab3, M4 EP16): S=4 at 512 tokens/rank, S=2 at 1024
+# (S=4 there posts too long); below 512 the per-chunk post (~12-20 us of GDA
+# calls) and gbatch overhead outweigh the overlap.
+_DISPATCH_READY_CHUNKS = {512: 4, 1024: 2}
+
+
+def dispatch_ready_chunks_for(max_tokens: int, num_qp: int, source_nodes: int) -> int:
+    """DCH: number of rail dispatch chunks with their own ready words, from the shape.
 
     Each QP posts its tokens as S chunk-major pieces (chunk c = tokens
     [c*max_tokens/S, (c+1)*max_tokens/S), split over the QPs), each followed by
     one ready word and a doorbell, so remote fanout starts on chunk 0 while the
-    rest is still on the wire. ``MEGAMOE_INTERNODE_DCH`` forces S (0/1 = off);
-    unset uses the per-TPR rule below. S is reduced until every chunk holds at
-    least 32 tokens and divides evenly over the QPs.
+    rest is still on the wire. Two source nodes only. S is reduced until every
+    chunk holds at least 32 tokens and divides evenly over the QPs. The result
+    is ``Stage1ArenaLayout.dispatch_ready_chunks``: the remote_chunk_ready region
+    and the Stage1 kernel both read it from there.
     """
-    raw = os.environ.get("MEGAMOE_INTERNODE_DCH", "")
-    # Rule (A/B crit_ab1/ab2/ab3, M4 EP16): S=4 at 512 tokens/rank, S=2 at 1024
-    # (S=4 there posts too long); below 512 the per-chunk post (~12-20 us of GDA
-    # calls) and gbatch overhead outweigh the overlap.
-    s = int(raw) if raw.strip() else {512: 4, 1024: 2}.get(max_tokens, 1)
-    s = max(1, min(8, s))
+    if int(source_nodes) != 2:
+        return 1
+    s = _DISPATCH_READY_CHUNKS.get(int(max_tokens), 1)
     while s > 1 and (max_tokens % (s * num_qp) or max_tokens // s < 32):
         s //= 2
     return s
 
 
-# NOTICKET: one launch-count word per CTA, indexed by workgroup id (= stage1.WORKER_BLOCKS).
-NOTICKET_ENTRY_SLOTS = 256
-
-
-def entry_slots() -> int:
-    """Words of the persistent ``entry_count`` region.
-
-    ``MEGAMOE_INTERNODE_NOTICKET`` (stage1): every CTA owns word ``block_id``
-    and counts its own launches there (plain load + store, no shared atomic);
-    otherwise one shared ticket counter.  Both start at zero with the arena.
-    """
-    return NOTICKET_ENTRY_SLOTS if noticket_enabled() else 1
-
-
-def noticket_enabled() -> bool:
-    # Default on at every TPR: replay safety crit_rs3/rs4 bitwise clean (t64-1024 + 96)
-    # and A/B crit_ab6 -1..-5 us. MEGAMOE_INTERNODE_NOTICKET=0 restores the ticket.
-    return os.environ.get("MEGAMOE_INTERNODE_NOTICKET", "1") != "0"
+# One launch-count word per Stage1 CTA (entry_count), indexed by workgroup id
+# (= stage1.WORKER_BLOCKS): every CTA counts its own launches there (plain
+# load + store, no shared atomic). The words start at zero with the arena.
+ENTRY_SLOTS = 256
 
 MAX_FUSED_TOKENS_PER_RANK = 16384
 MAX_FUSED_MODEL_DIM = 8192
@@ -288,6 +277,8 @@ class Stage1ArenaLayout:
     regions: tuple[ArenaRegion, ...]
     total_bytes: int
     activation_dtype: str = "fp4"
+    # DCH: rail dispatch chunks with their own ready words (dispatch_ready_chunks_for).
+    dispatch_ready_chunks: int = 1
 
     @property
     def local_experts(self) -> int:
@@ -490,6 +481,7 @@ class Stage1ArenaLayout:
             activation_dtype=activation_dtype,
         )
         chunks = (max_tokens + wire.records_per_chunk - 1) // wire.records_per_chunk
+        ready_chunks = dispatch_ready_chunks_for(max_tokens, num_qp, source_nodes)
         input_scale_bytes = hidden // 32
         output_scale_bytes = inter // 32
 
@@ -517,7 +509,7 @@ class Stage1ArenaLayout:
                 "remote_chunk_ready",
                 (
                     # DCH: one row of ready words per dispatch chunk (two nodes only).
-                    (parity_depth, max(chunks, dispatch_ready_chunks(max_tokens, num_qp)), num_qp)
+                    (parity_depth, max(chunks, ready_chunks), num_qp)
                     if source_nodes == 2
                     else (parity_depth, source_nodes - 1, chunks, num_qp)
                 ),
@@ -632,7 +624,7 @@ class Stage1ArenaLayout:
             # Eight independent consumer heads occupy separate cache lines.
             ("h1_queue_eos", (parity_depth,), torch.int64, 64),
             # Persistent launch state is intentionally not parity indexed.
-            ("entry_count", (entry_slots(),), torch.int64, 64),
+            ("entry_count", (ENTRY_SLOTS,), torch.int64, 64),
             ("epoch_gate", (1,), torch.int64, 64),
             ("error_count", (1,), torch.int32, 64),
             # GEMM2 reads expert-major IDs and maps them to physical activation
@@ -754,6 +746,7 @@ class Stage1ArenaLayout:
             regions=tuple(regions),
             total_bytes=_align_up(offset, 4096),
             activation_dtype=activation_dtype,
+            dispatch_ready_chunks=ready_chunks,
         )
 
     def region(self, name: str) -> ArenaRegion:

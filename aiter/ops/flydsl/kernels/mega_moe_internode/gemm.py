@@ -119,21 +119,6 @@ def _gate_up_batch(
     raise ValueError(f"unsupported A4W4 GMM1 activation {act!r}")
 
 
-def _swigluoai_lean(gs, us, limit):
-    """swigluoai of act.swiglu_mul_batch with fewer VALU ops (G1_EPI):
-    min(g, L) * sigmoid(1.702 g') * (clamp(u, -L, L) + 1); the up clamp is one
-    v_med3_f32 (rocdl.fmed3: FlyDSL has no clamp op that lowers to it; act.py's
-    max/max form is two v_maximum3) and 1.702 * -log2(e) folds into one constant
-    (one multiply before v_exp_f32 instead of two)."""
-    hi, lo = fx.Float32(limit), fx.Float32(-limit)
-    c = fx.Float32(-1.702 * LOG2E)
-    gates = [fmin_f32(g, hi) for g in gs]
-    ups = [fclamp_f32(u, lo, hi) for u in us]
-    es = [fx.exp2(g * c, fastmath="afn") for g in gates]
-    sig = [fx.Float32(rocdl.rcp(T.f32, _raw(fx.Float32(1.0) + e))) for e in es]
-    return [gates[i] * sig[i] * (ups[i] + fx.Float32(1.0)) for i in range(len(gs))]
-
-
 @flyc.jit
 def _gemm1_body_m16(
     lds_raw_ptr,
@@ -164,39 +149,13 @@ def _gemm1_body_m16(
     aqout_row_base=False,
     h1_wt=False,
     a_dtype="fp4",
-    kloop_fn=None,
-    kloop_kt=-1,
-    prologue_fn=None,
-    epi_acc_fn=None,
-    epi_end_fn=None,
-    epi_all=False,
-    rows_lds=None,
-    w1_aux=2,
-    b_defer=False,
     lane_remat=False,
 ):
-    # Hooks (stage1 G1_NEXT, all None = the original body):
-    # kloop_fn: called at the start of K step kloop_kt (after the previous
-    #   step's barrier, before its loads/MFMAs); later steps issue no loads.
-    # prologue_fn: called after the prologue's loads are issued, before the
-    #   A-scale LDS writes wait for them.
-    # epi_acc_fn: called after the accumulators are written to LDS, before the
-    #   epilogue barrier.  epi_end_fn: called after the last h1 store is issued.
-    # epi_all (G1_EPI): every thread quantizes rows (BM32/BM96: one row per
-    #   thread and pass, its e8m0 stored as one byte), the up clamp is one
-    #   v_med3 and the sigmoid's two multiplies are one.
-    # b_defer (G1_BDEF, BM32/BM64 path): the B refill of J is issued after the
-    #   MFMA cluster of J+1 (the last J's after the B-scale refill), not right
-    #   after its own cluster: the refill's VGPRs were just read/written by that
-    #   cluster, so the hazard recognizer put s_nop 1..6 before it (BM64).
     # lane_remat (stage1 PAD_SKIP, BM32 body next to a BM96 body): rebuild
     #   the epilogue's lane from v_mbcnt as BM96/128 do. Otherwise its
     #   tx-derived row/scale offsets are hoisted out of the persistent job
     #   loop, spilled at the kernel's 256 VGPRs, and each scratch reload's
     #   vmcnt(0) waits for the h1 store before it (2 per BM32 job).
-    # rows_lds (G1_NEXT=2): LDS i32 word index of [expert, row 0 .. BM-1] of
-    #   this m-block, staged by the caller; replaces the arg_eids/arg_mind
-    #   global reads at the head of the prologue (one round trip).
     # h1_wt: store h1 and its scales write-through (SC0|NT|SC1, as Stage2's
     # push) so a GPU-local reader on another XCD sees them once the wave's
     # vmcnt retires, without an L2 write-back (single fused kernel: GEMM2
@@ -226,8 +185,8 @@ def _gemm1_body_m16(
     kAStages, kSubBlocks, kMChunks, _ = _bm_constants(BM, BN, KH_TILE, K_TILES_TOTAL)
 
     BN_INT = BN // 2
-    # W1 buffer-load aux bits: 2 = nt (default); 0 = cached (G1_W1C).
-    b_aux = w1_aux
+    # W1 buffer-load aux bits: 2 = nt.
+    b_aux = 2
     # Four 16-column N subtiles per wave: two each for gate and up.
     NJ = BN // 64
     assert BN == 256, f"GMM1 BN must be 256, got {BN}"
@@ -252,26 +211,10 @@ def _gemm1_body_m16(
     n_block_idx = bx_i32 % fx.Int32(NUM_N_BLOCKS)
     m_block_idx = bx_i32 // fx.Int32(NUM_N_BLOCKS)
     m_row = m_block_idx * fx.Int32(BM)
-    if const_expr(rows_lds is not None):
-        _rows_i32 = fx.recast_iter(fx.Int32, lds_raw_ptr)
+    e = rocdl.readfirstlane(T.i32, _raw(_global_i32_at(arg_eids, m_block_idx)))
 
-        def _row_ld(word):
-            return Vec(
-                fx.make_view(
-                    fx.add_offset(_rows_i32, word), fx.make_layout(1, 1)
-                ).load()
-            )[0]
-
-        e = rocdl.readfirstlane(T.i32, _raw(_row_ld(fx.Int32(rows_lds))))
-
-        def _mind_at(idx):
-            return fx.Int32(_row_ld(idx - m_row + fx.Int32(rows_lds + 1)))
-
-    else:
-        e = rocdl.readfirstlane(T.i32, _raw(_global_i32_at(arg_eids, m_block_idx)))
-
-        def _mind_at(idx):
-            return _global_i32_at(arg_mind, idx)
+    def _mind_at(idx):
+        return _global_i32_at(arg_mind, idx)
     # h1 is written at the physical tile the m-block reads from.
     m_block_out = m_block_idx
     m_row_out = m_block_out * fx.Int32(BM)
@@ -740,21 +683,12 @@ def _gemm1_body_m16(
                 issue_b_load_j(b[K_C], K_C, j)
             issue_b_scale_load(b_scale_v[K_C], K_C)
             rocdl.sched_barrier(0)
-    if const_expr(prologue_fn is not None):
-        prologue_fn()
     gather_a_scale_write(gs_loads)
     _wait_lds_barrier(_vmcnt_after_a(0))
-    assert kloop_fn is None or kloop_kt + kStages >= K_TILES_TOTAL, (
-        "kloop_fn must run after the last refill (no loads behind it)"
-    )
     for kt in range_constexpr(K_TILES_TOTAL):
         has_next = kt + 1 < K_TILES_TOTAL
         refill = kt + kStages < K_TILES_TOTAL
         slot_b = kt % kStages
-        if const_expr(kloop_fn is not None and kt == kloop_kt):
-            rocdl.sched_barrier(0)
-            kloop_fn()
-            rocdl.sched_barrier(0)
         if const_expr(refill):
             rocdl.sched_barrier(0)
             issue_a_load_lds((kt + kStages) % 3, kt + kStages)
@@ -833,17 +767,11 @@ def _gemm1_body_m16(
                 if const_expr(BM != 128):
                     rocdl.s_setprio(0)
                 rocdl.sched_barrier(0)
-                if const_expr(refill and not b_defer):
+                if const_expr(refill):
                     issue_b_load_j(b[slot_b], kt + kStages, J)
-                if const_expr(refill and b_defer and J >= 1):
-                    issue_b_load_j(b[slot_b], kt + kStages, J - 1)
                 rocdl.sched_barrier(0)
         if const_expr(refill):
             issue_b_scale_load(b_scale_v[slot_b], kt + kStages)
-        if const_expr(refill and b_defer and BM not in (96, 128)):
-            # Same B vmem count per step: _vmcnt_after_a is unchanged.
-            rocdl.sched_barrier(0)
-            issue_b_load_j(b[slot_b], kt + kStages, NJW - 1)
         if const_expr(has_next):
             _wait_lds_barrier(_vmcnt_after_a(kt + 1))
 
@@ -916,8 +844,6 @@ def _gemm1_body_m16(
                     acc_store(idx, vec[v])
 
     store_acc_rows(0, kMChunks)
-    if const_expr(epi_acc_fn is not None):
-        epi_acc_fn()
     gpu.barrier()
 
     if const_expr(is_f8_a and (BM in (96, 128) or lane_remat)):
@@ -972,33 +898,15 @@ def _gemm1_body_m16(
             up_col = fx.Int32(128) + gate_col
             gate_vs[ee] = acc_load(acc_idx(row_local, gate_col))
             up_vs[ee] = acc_load(acc_idx(row_local, up_col))
-        if const_expr(epi_all and act == "swigluoai"):
-            result = _swigluoai_lean(gate_vs, up_vs, float(swiglu_limit))
-        else:
-            result = _gate_up_batch(
-                gate_vs,
-                up_vs,
-                act=act,
-                swiglu_limit=swiglu_limit,
-                situ_beta=situ_beta,
-                situ_linear_beta=situ_linear_beta,
-            )
-        if const_expr(is_f8_a and epi_all):
-            # Same BF16 rounding boundary, one v_cvt_pk_bf16_f32 per pair: the
-            # low half widens with a shift, the high half with a mask.
-            rounded = []
-            for p in range_constexpr(4):
-                w = (
-                    fx.Vector.from_elements(
-                        [result[2 * p], result[2 * p + 1]], fx.Float32
-                    )
-                    .to(fx.BFloat16)
-                    .bitcast(fx.Int32)[0]
-                )
-                rounded.append((w << fx.Int32(16)).bitcast(fx.Float32))
-                rounded.append((w & fx.Int32(-65536)).bitcast(fx.Float32))
-            result = rounded
-        elif const_expr(is_f8_a):
+        result = _gate_up_batch(
+            gate_vs,
+            up_vs,
+            act=act,
+            swiglu_limit=swiglu_limit,
+            situ_beta=situ_beta,
+            situ_linear_beta=situ_linear_beta,
+        )
+        if const_expr(is_f8_a):
             # The established A8W4 path materializes activation in BF16
             # before MXFP8 requantization; retain that rounding boundary.
             result = [value.to(fx.BFloat16).to(fx.Float32) for value in result]
@@ -1093,36 +1001,7 @@ def _gemm1_body_m16(
         else:
             _scalar_store(ascaleout_i16_tiles, addr // fx.Int32(2), pair_i32, fx.Int16)
 
-    if const_expr(epi_all and is_f8_a and kSubBlocks % 2 == 1):
-        # G1_EPI: 16 threads a row, all 512 threads, 32 rows a pass (the
-        # default leaves waves 4-7 idle at BM32 and in BM96's third block).
-        # Rows r and r+16 of a 32-row block share an i16 scale word, so each
-        # row stores its e8m0 as one byte (low byte: rows 0-15, high: 16-31).
-        ea_row = tx_i32 // fx.Int32(16)
-        ea_hi = ea_row // fx.Int32(16)
-        ea_m = ea_row % fx.Int32(16)
-        for sub in range_constexpr(kSubBlocks):
-            s_row = _epi_row(fx.Int32(sub * 32) + ea_row)
-            if kk == fx.Int32(0):
-                chunk = m_block_out * fx.Int32(kSubBlocks) + fx.Int32(sub)
-                dword_off = _layout_idx(ascaleout_layout, chunk, ku_o, wave_grp, ea_m)
-                baddr = dword_off * fx.Int32(4) + ikxdl * fx.Int32(2) + ea_hi
-                if const_expr(h1_wt):
-                    buffer_ops.buffer_store(
-                        s_row.to(fx.Int8),
-                        ascaleout_rsrc,
-                        baddr,
-                        cache_modifier=_H1_CM,
-                        offset_is_bytes=True,
-                    )
-                else:
-                    _scalar_store(
-                        _global_scalar_tiles(arg_ascaleout, fx.Int8, 1 << 26),
-                        baddr,
-                        s_row,
-                        fx.Int8,
-                    )
-    elif const_expr(kSubBlocks == 1):
+    if const_expr(kSubBlocks == 1):
         # BM 32 x 8 waves: one 32-row block; the first 256 threads take it.
         if tx_i32 < fx.Int32(256):
             s_lo = _epi_row(m_lane)
@@ -1147,8 +1026,6 @@ def _gemm1_body_m16(
                 s_hi = _epi_row(sub * fx.Int32(32) + fx.Int32(16) + m_lane)
                 if kk == fx.Int32(0):
                     _store_scale_pair(sub, s_lo, s_hi)
-    if const_expr(epi_end_fn is not None):
-        epi_end_fn()
 
 
 # Preserve the private import spelling used by the fused wrappers while making
