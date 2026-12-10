@@ -176,7 +176,22 @@ class _TuneTable:
             if self._cache is None or self._cache_path != path:
                 self._cache = self._load(path)
                 self._cache_path = path
-            return self._cache.get(key)
+            row = self._cache.get(key)
+            if row is not None:
+                return row
+            # Redundant experts only add physical replicas per rank, so a shape
+            # without its own row takes the row of the same shape with the
+            # nearest per-rank expert count (ties: the smaller count).
+            near = [k for k in self._cache if k[:4] + k[5:] == key[:4] + key[5:]]
+            if not near:
+                return None
+            best = min(near, key=lambda k: (abs(k[4] - key[4]), k[4]))
+            logger.info(
+                "tune lookup: no row for experts=%d, using the experts=%d row",
+                key[4],
+                best[4],
+            )
+            return self._cache[best]
 
 
 def _chip() -> tuple[str, int]:
@@ -422,7 +437,8 @@ def lookup_tune(
     """Return one paired configuration, or None when the shape/path has no row.
 
     ``token`` is the GEMM row count (tokens per rank times topk); the CSV uses
-    per-rank ``tokens``. ``expert`` maps to the per-rank ``experts`` column.
+    per-rank ``tokens``. ``expert`` maps to the per-rank ``experts`` column;
+    without an exact row, the same shape's nearest ``experts`` row is used.
     Stage1 and Stage2 share the row, including its split path.
     """
     row = TUNE_TABLE.lookup(
