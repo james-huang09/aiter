@@ -51,7 +51,10 @@ def dispatch_ready_chunks(max_tokens: int, num_qp: int) -> int:
     least 32 tokens and divides evenly over the QPs.
     """
     raw = os.environ.get("MEGAMOE_INTERNODE_DCH", "")
-    s = int(raw) if raw.strip() else 1
+    # Rule (A/B crit_ab1, M4 EP16): S=4 at 512 tokens/rank; per-chunk post and
+    # gbatch overhead outweighs the overlap below that, and at 1024 the remote
+    # plane waits for the seal anyway.
+    s = int(raw) if raw.strip() else (4 if max_tokens == 512 else 1)
     s = max(1, min(8, s))
     while s > 1 and (max_tokens % (s * num_qp) or max_tokens // s < 32):
         s //= 2

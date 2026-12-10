@@ -503,7 +503,8 @@ def _compile_stage1(
     # waiting for the ready-word post and flush (each GDA call is 3-8 us here,
     # ktrace crit_kt2), so the NIC starts on the data earlier. The ready word is
     # still posted after it on the same QP and released by the flush.
-    EDB = os.environ.get("MEGAMOE_INTERNODE_EDB", "0") != "0"
+    # Default on at every TPR (A/B crit_ab1: -2..-10 us).
+    EDB = os.environ.get("MEGAMOE_INTERNODE_EDB", "1") != "0"
     DCH_CT = MAX_TOKENS // DCH  # tokens per chunk
     DCH_QT = DCH_CT // RAIL_QPS  # tokens per (chunk, QP)
     kernel_name = (
