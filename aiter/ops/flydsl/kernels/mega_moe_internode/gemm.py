@@ -150,7 +150,15 @@ def _gemm1_body_m16(
     h1_wt=False,
     a_dtype="fp4",
     lane_remat=False,
+    a_row_bytes=None,
+    as_row_dw=None,
+    expert=None,
 ):
+    # Shared experts (shared_experts.py) read A straight from the input rail
+    # records: ``arg_mind`` None maps m-block row r to A row r (no tile map),
+    # ``a_row_bytes`` / ``as_row_dw`` are the record stride in bytes / dwords
+    # for A and its packed 1x32 scales, and ``expert`` (wave-uniform i32)
+    # replaces the per-m-block expert id load. Defaults keep the routed body.
     # lane_remat (stage1 PAD_SKIP, BM32 body next to a BM96 body): rebuild
     #   the epilogue's lane from v_mbcnt as BM96/128 do. Otherwise its
     #   tx-derived row/scale offsets are hoisted out of the persistent job
@@ -169,7 +177,7 @@ def _gemm1_body_m16(
     is_f8_a = a_dtype == "fp8"
     KH_TILE = BK if is_f8_a else BK // 2
     K_HALF = k_half_for(K)
-    A_ROW_BYTES = K if is_f8_a else K_HALF
+    A_ROW_BYTES = (K if is_f8_a else K_HALF) if a_row_bytes is None else int(a_row_bytes)
     K_TILES_TOTAL = k_tiles_total_for(K, BK)
     kAS_per_chunk_dw = kas_per_chunk_dw_for(K)
     # B scales pad their K groups to eight like A scales (shuffle_scale_a16w4 /
@@ -211,9 +219,14 @@ def _gemm1_body_m16(
     n_block_idx = bx_i32 % fx.Int32(NUM_N_BLOCKS)
     m_block_idx = bx_i32 // fx.Int32(NUM_N_BLOCKS)
     m_row = m_block_idx * fx.Int32(BM)
-    e = rocdl.readfirstlane(T.i32, _raw(_global_i32_at(arg_eids, m_block_idx)))
+    if const_expr(expert is None):
+        e = rocdl.readfirstlane(T.i32, _raw(_global_i32_at(arg_eids, m_block_idx)))
+    else:
+        e = expert
 
     def _mind_at(idx):
+        if const_expr(arg_mind is None):
+            return idx
         return _global_i32_at(arg_mind, idx)
     # h1 is written at the physical tile the m-block reads from.
     m_block_out = m_block_idx
@@ -452,7 +465,7 @@ def _gemm1_body_m16(
     _GS_ITEMS = kSubBlocks * 16 * K_TILES_TOTAL
     _GS_THREADS = NW * 64
     _GS_PASS = (_GS_ITEMS + _GS_THREADS - 1) // _GS_THREADS
-    _GS_ROW_DW = K // 32 // 4
+    _GS_ROW_DW = K // 32 // 4 if as_row_dw is None else int(as_row_dw)
 
     def gather_a_scale_issue():
         tid = wave * fx.Int32(64) + lane

@@ -72,6 +72,7 @@ from .mega_moe_internode_config import (
     select_stage2_waves,
 )
 from .quant import get_rail_record_quant
+from .shared_experts import SH_BM, SHARED_MODES, shared_workspace_layout
 from .single_kernel import compile_single_kernel
 from .stage1 import WORKER_BLOCKS, compile_stage1
 from .stage2 import (
@@ -297,6 +298,16 @@ class MegaMoEInternode:
     or uint8 scales) in the preshuffled layouts; only their device, element
     size, contiguity and total bytes are checked.
 
+    Fused shared experts: ``shared_w1, shared_w1_scale, shared_w2,
+    shared_w2_scale`` (optional, same format and :meth:`prepare_weights`
+    layout as the routed weights, leading dim ``N_max``) let
+    ``forward(..., fused_shared_experts=N)`` with ``1 <= N <= N_max`` add
+    ``sum_j w[t, j] * expert_j(x[t])`` for the first N shared experts. They are
+    not routed: every rank computes them on its own rows while the dispatch
+    runs, and the combine adds them before the one BF16 rounding. N=0 runs the
+    routed kernels unchanged; an instance can switch N per call. Needs
+    ``max_tok_per_rank`` >= 32 and no token-ready stage2 (TPR >= 2048 SDMA).
+
     ``forward`` returns a view of an operator-owned buffer that the next
     forward overwrites; copy it to keep it.  Forwards of one instance must be
     issued on one stream (they share the records and the window), on the
@@ -318,7 +329,9 @@ class MegaMoEInternode:
         swiglu_limit: float = 0.0, fanout_masks: tuple[int, ...] = (),
         comm_quant: str = "fp8", communicator=None, max_recv_routes_per_rank: int | None = None,
         act: str = "silu", situ_beta: float = 1.0, situ_linear_beta: float = 1.0,
-        gpus_per_node: int = GPUS_PER_NODE):
+        gpus_per_node: int = GPUS_PER_NODE, shared_w1: torch.Tensor | None = None,
+        shared_w1_scale: torch.Tensor | None = None, shared_w2: torch.Tensor | None = None,
+        shared_w2_scale: torch.Tensor | None = None):
     # fmt: on
         if mega_scheme != "fixedslot":
             raise ValueError("mega_scheme must be 'fixedslot'")
@@ -377,6 +390,13 @@ class MegaMoEInternode:
         self._w1_scale = _as_bytes(w1_scale)
         self._w2 = _as_bytes(w2)
         self._w2_scale = _as_bytes(w2_scale)
+        # Fused shared experts (forward(fused_shared_experts=N)): weights of up
+        # to shared_n_max experts, a rank-private workspace allocated on first use.
+        self.shared_n_max = 0
+        self._sh_weights: tuple[torch.Tensor, ...] = ()
+        self._sh_ws: torch.Tensor | None = None
+        self._sh_layout: dict | None = None
+        self._set_shared_weights(shared_w1, shared_w1_scale, shared_w2, shared_w2_scale)
 
         self._s1_tile, self.layout, self.buffer_plan = self._window_plan(
             world_size=self.world_size, gpus_per_node=self.gpus_per_node,
@@ -606,7 +626,8 @@ class MegaMoEInternode:
         ``w2`` [E, model_dim, inter_dim // 2] are packed FP4; their E8M0
         scales are per 1x32 along K, [E, rows, K // 32] or [E * rows, K // 32].
         Returns ``(w1, w1_scale, w2, w2_scale)`` for the constructor or
-        :meth:`bind_weights`; A4W4 and A8W4 take the same weights."""
+        :meth:`bind_weights`; A4W4 and A8W4 take the same weights. Shared
+        experts' weights go through this too (E = N_max)."""
         experts = w1.shape[0]
         return (
             shuffle_weight(w1, layout=(16, 16)),
@@ -617,20 +638,60 @@ class MegaMoEInternode:
             ),
         )
 
-    def bind_weights(self, w1, w1_scale, w2, w2_scale) -> None:
+    def bind_weights(self, w1, w1_scale, w2, w2_scale, *, shared_w1=None, shared_w1_scale=None,
+                     shared_w2=None, shared_w2_scale=None) -> None:
         """Point the next forwards at another layer's weights (same layouts as
         the constructor).  One instance serves every shape-identical MoE layer;
         the kernels read the weight addresses as runtime arguments, so a CUDA
         graph captured after this call keeps that layer's addresses. Captured
-        weights stay alive until close.
+        weights stay alive until close. The shared-expert weights (all four or
+        none) replace the bound ones when given; without them the previous
+        shared weights stay bound.
         Callers must order weight preparation before the forward's stream."""
         if self._closed:
             raise RuntimeError("MegaMoEInternode is closed")
         self._check_weight_bytes(w1, w1_scale, w2, w2_scale)
+        shared = (shared_w1, shared_w1_scale, shared_w2, shared_w2_scale)
+        if any(t is not None for t in shared):
+            self._set_shared_weights(*shared)
         weights = tuple(_as_bytes(t) for t in (w1, w1_scale, w2, w2_scale))
         self._w1, self._w1_scale, self._w2, self._w2_scale = weights
         self._k1_ptrs["arg_bq"] = self._w2.data_ptr()
         self._k1_ptrs["arg_bscale"] = self._w2_scale.data_ptr()
+
+    def _shared_expert_bytes(self) -> dict:
+        h, i = self.model_dim, self.inter_dim
+        return {"w1": 2 * i * h // 2, "w1_scale": 2 * i * (h // 32),
+                "w2": h * i // 2, "w2_scale": h * (i // 32)}
+
+    def _set_shared_weights(self, w1, w1_scale, w2, w2_scale) -> None:
+        """Bind the shared experts' weights ([N_max, ...], routed layouts)."""
+        tensors = {"shared_w1": w1, "shared_w1_scale": w1_scale,
+                   "shared_w2": w2, "shared_w2_scale": w2_scale}
+        given = [t is not None for t in tensors.values()]
+        if not any(given):
+            return
+        if not all(given):
+            raise ValueError("shared_w1, shared_w1_scale, shared_w2, shared_w2_scale go together")
+        per = self._shared_expert_bytes()
+        n_max = None
+        for (name, tensor), key in zip(tensors.items(), per):
+            if tensor.device != self.device:
+                raise ValueError(f"{name} is on {tensor.device}, expected {self.device}")
+            if tensor.element_size() != 1 or not tensor.is_contiguous():
+                raise ValueError(f"{name} must be a contiguous 1-byte tensor, got {tensor.dtype}")
+            nbytes = tensor.numel()
+            if nbytes == 0 or nbytes % per[key]:
+                raise ValueError(f"{name} has {nbytes} bytes, not a multiple of {per[key]}")
+            n = nbytes // per[key]
+            if n_max not in (None, n):
+                raise ValueError("shared expert weights disagree on the expert count")
+            n_max = n
+        if self._sh_weights and n_max > self.shared_n_max:
+            # The workspace is sized for N_max; reallocate it on next use.
+            self._sh_ws = None
+        self.shared_n_max = int(n_max)
+        self._sh_weights = tuple(_as_bytes(t) for t in (w1, w1_scale, w2, w2_scale))
 
     def _check_weight_bytes(self, w1, w1_scale, w2, w2_scale) -> None:
         for name, tensor in (("w1", w1), ("w1_scale", w1_scale), ("w2", w2), ("w2_scale", w2_scale)):
@@ -1089,35 +1150,136 @@ class MegaMoEInternode:
             )
         return per_1x32_mx_quant(x_bf16, quant_mode=self._activation_dtype)
 
-    def forward(self, x_bf16, wts, topk_ids, *, stream=None, slice_output=True, mask_invalid_slots=None):
+    def forward(self, x_bf16, wts, topk_ids, *, stream=None, slice_output=True, mask_invalid_slots=None,
+                fused_shared_experts: int = 0, shared_wts: torch.Tensor | None = None):
         """Return this rank's BF16 output for ``[T, H]``, with ``0 <= T <= mtpr``.
 
         Every rank still participates at the compiled communication capacity.
         ``slice_output=False`` exposes the full capacity, including zero pad rows.
         ``mask_invalid_slots`` (MegaMoEV2 compatibility): ``None``/``True``;
         -1 top-k slots are always skipped.
+
+        ``fused_shared_experts=N`` (0 = routed only) adds the first N bound
+        shared experts, each row weighted by ``shared_wts`` [T, N] float32
+        (default 1.0). ``topk_ids`` / ``wts`` may instead carry ``topk + N``
+        columns in ATOM's LOCAL_REPLICA numbering (``epr + N`` experts per
+        rank, the shared ones last on every rank): the routed ids are
+        renumbered on device and the last N weights are the shared weights.
         """
         if x_bf16.dtype != torch.bfloat16 or not x_bf16.is_contiguous():
             raise ValueError("x_bf16 must be contiguous bfloat16")
         tokens = self._input_rows(x_bf16, self.model_dim)
-        self._check_routing(x_bf16, wts, topk_ids, stream, mask_invalid_slots)
+        n, replica = self._shared_call(fused_shared_experts, topk_ids, shared_wts, tokens)
+        self._check_routing(x_bf16, wts, topk_ids, stream, mask_invalid_slots,
+                            cols=self.topk + (n if replica else 0))
         launch_stream = self._fx_stream(stream)
         # One launch quantizes x and packs it with ids/weights into the records.
         args = (
             x_bf16.data_ptr(), topk_ids.data_ptr(), wts.data_ptr(), self._rec_q.data_ptr(),
-            tokens, self._quant_grid, launch_stream,
+            tokens, self._quant_grid,
         )
         name = "record_quant" if tokens == self.mtpr else "record_quant_padded"
+        if replica:
+            name = self._replica_quant_launcher(name, n)
+            shared_wts = self._sh_wts_buf
+            args = (*args, shared_wts.data_ptr())
+        args = (*args, launch_stream)
         compiled = self._compiled.get(name)
         if compiled is None or env.compile.compile_only:
             self._compile_launcher(name, args)
         else:
             compiled(*args)
-        out = self._run(wts, topk_ids, launch_stream, slice_output)
+        out = self._run(wts, topk_ids, launch_stream, slice_output,
+                        shared=self._shared_run_args(n, shared_wts, tokens))
         return out[:tokens] if slice_output and tokens != self.mtpr else out
 
+    def _shared_call(self, fused_shared_experts, topk_ids, shared_wts, tokens):
+        """Validate a forward's shared-expert arguments: (N, LOCAL_REPLICA input)."""
+        n = int(fused_shared_experts)
+        if n == 0:
+            if shared_wts is not None:
+                raise ValueError("shared_wts needs fused_shared_experts > 0")
+            return 0, False
+        if not 1 <= n <= self.shared_n_max:
+            raise ValueError(
+                f"fused_shared_experts must be in [0, {self.shared_n_max}] (bound shared experts)")
+        if self.mtpr % SH_BM:
+            raise ValueError(f"fused shared experts need max_tok_per_rank % {SH_BM} == 0")
+        if self._k1_compile.get("token_ready"):
+            raise ValueError("fused shared experts do not support the token-ready stage2")
+        replica = topk_ids.dim() == 2 and int(topk_ids.shape[1]) == self.topk + n
+        if replica and shared_wts is not None:
+            raise ValueError("LOCAL_REPLICA input carries the shared weights; drop shared_wts")
+        if shared_wts is not None:
+            if (shared_wts.dtype != torch.float32 or not shared_wts.is_contiguous()
+                    or tuple(shared_wts.shape) != (tokens, n)):
+                raise ValueError(f"shared_wts must be contiguous float32 [{tokens}, {n}]")
+            if shared_wts.device != self.device:
+                raise ValueError(f"shared_wts is on {shared_wts.device}, expected {self.device}")
+        self._shared_workspace()
+        return n, replica
+
+    def _shared_workspace(self) -> None:
+        """Rank-private shared-expert buffers (normal device memory, not the
+        window), allocated for N_max on first use. Zeroed once: the counters
+        rewind themselves and the ready words are generation-tagged."""
+        if self._sh_ws is not None:
+            return
+        self._sh_layout = shared_workspace_layout(
+            n_max=self.shared_n_max, mtpr=self.mtpr, hidden=self.model_dim,
+            inter=self.inter_dim, a_dtype=self._activation_dtype)
+        self._sh_ws = torch.zeros(self._sh_layout["bytes"], dtype=torch.uint8, device=self.device)
+        self._sh_ones = torch.ones(self.mtpr * self.shared_n_max, dtype=torch.float32,
+                                   device=self.device)
+        self._sh_wts_buf = torch.zeros(self.mtpr * self.shared_n_max, dtype=torch.float32,
+                                       device=self.device)
+
+    def _replica_quant_launcher(self, name, n) -> str:
+        key = f"{name}_rep{n}"
+        if key not in self._launchers:
+            self._launchers[key] = get_rail_record_quant(
+                self.model_dim, self.topk, self._activation_dtype,
+                pad_tokens=0 if name == "record_quant" else self.mtpr, replica=n, epr=self.epr)
+        return key
+
+    def _shared_run_args(self, n, shared_wts, tokens):
+        if n == 0:
+            return None
+        return (n, self._sh_ones if shared_wts is None else shared_wts, tokens)
+
+    def _shared_mode(self) -> str:
+        """Where the shared units run: tune-table field ``shared_mode``, else
+        the host rule (see SHARED_MODES in shared_experts.py)."""
+        import os
+
+        # Experiment switch for the pre/post A/B; removed once the rule is set.
+        mode = os.environ.get("MEGAMOE_INTERNODE_SHARED_MODE", "")
+        if not mode:
+            tuned = (self._s2_tuned or {}).get("shared_mode")
+            mode = tuned if isinstance(tuned, str) and tuned else (
+                "post" if self._s1_tile["split_local"] else "pre")
+        if mode not in SHARED_MODES:
+            raise ValueError(f"shared mode must be one of {SHARED_MODES}, got {mode!r}")
+        return mode
+
+    def _shared_launcher(self, n: int) -> str:
+        mode = self._shared_mode()
+        name = f"single_fse{n}{mode}"
+        if name not in self._launchers:
+            bn = self._gemm2_bn if self.model_dim % (2 * self._gemm2_bn) == 0 else 128
+            self._launchers[name] = compile_single_kernel(
+                self._stage1, self._k1_compile, self._k2_compile, int(self._stage1.grid),
+                shared={"n": n, "mode": mode, "layout": self._sh_layout,
+                        "hidden": self.model_dim, "inter": self.inter_dim,
+                        "a_dtype": self._activation_dtype,
+                        "rec_bytes": self._record_quant.layout[0], "g2_bn": bn,
+                        "act": self.activation, "swiglu_limit": self.swiglu_limit or None,
+                        "situ_beta": self.situ_beta, "situ_linear_beta": self.situ_linear_beta})
+        return name
+
     def forward_prequant(self, x_q, scales, wts, topk_ids, *, stream=None, slice_output=True,
-                         mask_invalid_slots=None):
+                         mask_invalid_slots=None, fused_shared_experts: int = 0,
+                         shared_wts: torch.Tensor | None = None):
         """Same as :meth:`forward` for input already quantized by :meth:`quantize`."""
         payload_dtype = (torch.float8_e4m3fn,) if self.quant == "a8w4" else _FP4_DTYPES
         payload_cols = self.layout.stage1.wire.payload_bytes
@@ -1129,22 +1291,35 @@ class MegaMoEInternode:
             raise ValueError(f"scales must be contiguous uint8 E8M0 [{tokens}, {self.model_dim // 32}]")
         if scales.device != self.device:
             raise ValueError(f"scales is on {scales.device}, expected {self.device}")
-        self._check_routing(x_q, wts, topk_ids, stream, mask_invalid_slots)
+        n, replica = self._shared_call(fused_shared_experts, topk_ids, shared_wts, tokens)
+        self._check_routing(x_q, wts, topk_ids, stream, mask_invalid_slots,
+                            cols=self.topk + (n if replica else 0))
         if stream is not None and not isinstance(stream, torch.cuda.Stream):
             raise ValueError("forward_prequant needs stream=None or a torch.cuda.Stream")
         # The copies into the records must be ordered before stage1 on the same stream.
         with torch.cuda.stream(stream if stream is not None else torch.cuda.current_stream()):
+            if tokens and replica:
+                k, slots = self.topk, self.epr + n
+                ids = topk_ids[:, :k]
+                q = torch.div(ids, slots, rounding_mode="floor")
+                self._rec_ids[:tokens].copy_(torch.where(ids < 0, ids, q * self.epr + ids - q * slots))
+                self._rec_weights[:tokens].copy_(wts[:, :k])
+                self._sh_wts_buf[: tokens * n].view(tokens, n).copy_(wts[:, k:])
+            if replica:
+                shared_wts = self._sh_wts_buf
             if tokens:
                 self._rec_q[:tokens].copy_(x_q.view(torch.uint8))
                 self._rec_scale[:tokens].copy_(scales)
-                self._rec_ids[:tokens].copy_(topk_ids)
-                self._rec_weights[:tokens].copy_(wts)
+                if not replica:
+                    self._rec_ids[:tokens].copy_(topk_ids)
+                    self._rec_weights[:tokens].copy_(wts)
             if tokens < self.mtpr:
                 self._rec_q[tokens:].zero_()
                 self._rec_scale[tokens:].fill_(127)
                 self._rec_ids[tokens:].fill_(-1)
                 self._rec_weights[tokens:].zero_()
-        out = self._run(wts, topk_ids, self._fx_stream(stream), slice_output)
+        out = self._run(wts, topk_ids, self._fx_stream(stream), slice_output,
+                        shared=self._shared_run_args(n, shared_wts, tokens))
         return out[:tokens] if slice_output and tokens != self.mtpr else out
 
     forward_bf16 = forward
@@ -1164,7 +1339,7 @@ class MegaMoEInternode:
             raise ValueError(f"input rows must be in [0, {self.mtpr}], got {tokens}")
         return tokens
 
-    def _check_routing(self, x, wts, topk_ids, stream, mask_invalid_slots) -> None:
+    def _check_routing(self, x, wts, topk_ids, stream, mask_invalid_slots, cols=None) -> None:
         if self._closed:
             raise RuntimeError("MegaMoEInternode is closed")
         if mask_invalid_slots is not None and not mask_invalid_slots:
@@ -1175,7 +1350,7 @@ class MegaMoEInternode:
         stream_device = stream.device if isinstance(stream, torch.cuda.Stream) else None
         if torch.cuda.current_device() != self.device.index or stream_device not in (None, self.device):
             raise RuntimeError(f"forward must run on {self.device} (current device / stream mismatch)")
-        shape = (int(x.shape[0]), self.topk)
+        shape = (int(x.shape[0]), self.topk if cols is None else int(cols))
         if wts.dtype != torch.float32 or not wts.is_contiguous() or tuple(wts.shape) != shape:
             raise ValueError(f"wts must be contiguous float32 {list(shape)}")
         if topk_ids.dtype != torch.int32 or not topk_ids.is_contiguous() or tuple(topk_ids.shape) != shape:
@@ -1203,7 +1378,7 @@ class MegaMoEInternode:
 
     def _record_weight_usage(self, stream: torch.cuda.Stream) -> None:
         """Keep raw-pointer weights valid for eager launches and captured graphs."""
-        weights = (self._w1, self._w1_scale, self._w2, self._w2_scale)
+        weights = (self._w1, self._w1_scale, self._w2, self._w2_scale, *self._sh_weights)
         with torch.cuda.stream(stream):
             if torch.cuda.is_current_stream_capturing():
                 self._graph_weights.update((w.data_ptr(), w) for w in weights)
@@ -1211,7 +1386,7 @@ class MegaMoEInternode:
                 for weight in weights:
                     weight.record_stream(stream)
 
-    def _run(self, wts, topk_ids, stream, slice_output):
+    def _run(self, wts, topk_ids, stream, slice_output, shared=None):
         torch_stream = self._torch_stream(stream)
         self._record_weight_usage(torch_stream)
         runtime = self._runtime
@@ -1237,9 +1412,19 @@ class MegaMoEInternode:
         extra_args = (
             *(p.get(k, 0) for k in ("arg_expert_count", "arg_sd_send", "arg_sd_tb",
                                   "arg_sd_plan", "arg_sd_cdone", "arg_tr_mcnt", "arg_tr_sdprog")),
-            stream,
         )
-        launches = (("single", (*s1_args, *gemm2_args, *output_args, *extra_args)),)
+        name, sh_args = "single", ()
+        if shared is not None:
+            # (N, shared weights [T, N] f32, T): the _fse kernel's extra arguments.
+            n, sh_wts, tokens = shared
+            name = self._shared_launcher(n)
+            if torch.cuda.is_current_stream_capturing():
+                self._graph_weights[sh_wts.data_ptr()] = sh_wts
+            else:
+                sh_wts.record_stream(torch_stream)
+            sh_args = (*(w.data_ptr() for w in self._sh_weights), sh_wts.data_ptr(),
+                       self._sh_ws.data_ptr(), tokens)
+        launches = ((name, (*s1_args, *gemm2_args, *output_args, *extra_args, *sh_args, stream)),)
         for name, args in launches:
             compiled = self._compiled.get(name)
             if compiled is None or env.compile.compile_only:
@@ -1293,6 +1478,7 @@ class MegaMoEInternode:
                 "_k1_trb", "_k1_arrival_count", "_k1_peer_table", "_k2_scratch",
                 "_sd_send", "_sd_tile_base", "_sd_plan", "_sd_cdone",
                 "_tr_mcnt", "_tr_sdprog",
+                "_sh_weights", "_sh_ws", "_sh_ones", "_sh_wts_buf",
             ):
                 self.__dict__.pop(name, None)
             for name in ("_compiled", "_launchers", "_k1_ptrs"):

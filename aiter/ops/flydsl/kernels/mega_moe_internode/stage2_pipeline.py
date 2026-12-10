@@ -44,8 +44,12 @@ def compile_stage2_pipeline(k1_kw: dict, k2_kw: dict, k2_ctas: int):
              arg_output_bf16: fx.Int64, arg_scratch: fx.Int64, local_tokens: fx.Int32,
              arg_expert_count: fx.Int64, arg_sd_send: fx.Int64, arg_sd_tb: fx.Int64,
              arg_sd_plan: fx.Int64, arg_sd_cdone: fx.Int64, arg_tr_mcnt: fx.Int64,
-             arg_tr_sdprog: fx.Int64, lds_ptr=None, grp_sync=None, gen_value=None, plan_ctx=None):
+             arg_tr_sdprog: fx.Int64, lds_ptr=None, grp_sync=None, gen_value=None, plan_ctx=None,
+             shared=None):
     # fmt: on
+        # shared: fused shared experts, handed to the combine (k2 Phase 3).
+        if const_expr(shared is not None and tr):
+            raise ValueError("fused shared experts need token_ready off")
         bx = fx.Int32(fx.block_idx.x)
         ktrace.range_push("S2 kernel")
         k2_call = functools.partial(k2_body, gen_value=gen_value)
@@ -98,7 +102,8 @@ def compile_stage2_pipeline(k1_kw: dict, k2_kw: dict, k2_ctas: int):
         if bx < fx.Int32(k2_ctas):
             ktrace.range_push("S2 part2")
             k2_call(dev_comm, arena_win, arena_ptr, arg_output_bf16, arg_scratch,
-                    local_tokens, bx, fx.Int32(k2_ctas), part=2 if remote_first else 0)
+                    local_tokens, bx, fx.Int32(k2_ctas), part=2 if remote_first else 0,
+                    **({} if shared is None else {"shared": shared}))
             ktrace.range_pop()
         ktrace.range_pop()
 

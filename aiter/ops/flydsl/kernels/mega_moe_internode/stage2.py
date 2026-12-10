@@ -1978,6 +1978,23 @@ def _fp8_decode8(packed2, scale_e8m0):
     return fx.Vector.from_elements(lanes, Float32)
 
 
+def _shared_entry_points(shared):
+    """(drain(gen), combine_wait(gen), combine_loads(token, col)) of the fused
+    shared experts (shared_experts.build_shared_experts), bound to their args."""
+    hooks, args, lds = shared.hooks, shared.args, shared.lds
+
+    def drain(gen):
+        hooks.drain(lds, gen, args)
+
+    def wait(gen):
+        hooks.combine_wait(gen, args)
+
+    def loads(token, col):
+        return hooks.combine_loads(token, col, args)
+
+    return drain, wait, loads
+
+
 def compile_stage2_node_combine(
     *,
     hidden: int,
@@ -2325,7 +2342,20 @@ def compile_stage2_node_combine(
         part=0,
         gen_value=None,
         p1_lds=None,
+        shared=None,
     ):
+        # shared (single kernel, fused shared experts; shared_experts.py):
+        # SimpleNamespace(hooks, args, post). Phase 3 adds sh_out[j] to the
+        # routed sum before the BF16 rounding; with post the non-QP-owner
+        # CTAs drain the shared units right before Phase 3.
+        if const_expr(shared is not None and (TRC or part == 1)):
+            raise ValueError("fused shared experts need Phase 3 without token_ready")
+        # Plain callables: the AST rewriter takes a method call on a captured
+        # object inside a dynamic if/for (shared.hooks.x(...)) for a mutation
+        # and tries to carry that object as scf state.
+        sh_drain = sh_wait = sh_loads = None
+        if const_expr(shared is not None):
+            sh_drain, sh_wait, sh_loads = _shared_entry_points(shared)
         if const_expr(sdma and part not in (1, 2)):
             raise ValueError("sdma kernel2 runs only as the fused parts 1 and 2")
         # P1DYN applies to part 1 only; its claim broadcast uses the LDS word the
@@ -3080,6 +3110,11 @@ def compile_stage2_node_combine(
                     comm.store_i32_global_system_relaxed(
                         arg_scratch + fx.Int64(S_WQE + _peer_index * NUM_QP) * fx.Int64(4)
                         + fx.Int64(bx) * fx.Int64(4), fx.Int32(0))
+          if const_expr(shared is not None and shared.post):  # noqa: SIM102
+              # Fused shared experts "post": the QP owners reap; the others
+              # compute the shared units while the remote partials arrive.
+              if bx >= fx.Int32(NUM_QP):
+                  sh_drain(generation)
           # Phase 3: all CTAs perform inter-node reduction and unpermute output.
           # Both node partials are already reduced. Add and unpermute them;
           # synchronize once per CTA/chunk and distribute its work across waves.
@@ -3114,6 +3149,10 @@ def compile_stage2_node_combine(
                         group_ready_ptr + fx.Int64(_peer_index * GROUP_PEER_BYTES)
                         + fx.Int64(ck) * fx.Int64(8), return_generation)
                     ktrace.mark("S2 p3 peer", fx.Int32(_peer_index * 64) + ck)
+                if const_expr(shared is not None):
+                    # Every shared GEMM2 unit of this rank is done (its rows
+                    # are read with SC1 loads below).
+                    sh_wait(generation)
             gpu.barrier()
             _invalidate_l1()
             ktrace.range_pop()
@@ -3183,9 +3222,15 @@ def compile_stage2_node_combine(
                             rx_rsrc,
                             fx.Int32(_peer_index * RX_PEER_BYTES // 4)
                             + out_index // fx.Int32(2), vec_width=4, dtype=T.i32))
+                if const_expr(shared is not None):
+                    # Shared-expert rows (BF16, j ascending), loaded with the partials.
+                    return out_index, (parts, sh_loads(token, col))
                 return out_index, parts
 
             def _cmb_store(ok, out_index, parts):
+                sh_parts = []
+                if const_expr(shared is not None):
+                    parts, sh_parts = parts
                 totals = None
                 for p in parts:
                     if const_expr(RAIL_FP8):
@@ -3196,6 +3241,10 @@ def compile_stage2_node_combine(
                         totals = [fx.Float32(vals[i]) for i in range_constexpr(VEC)]
                     else:
                         totals = [totals[i] + fx.Float32(vals[i]) for i in range_constexpr(VEC)]
+                for sp in sh_parts:
+                    # routed (fp32) + sh_out[0] + sh_out[1] ..., one BF16 rounding.
+                    svals = fx.Vector(sp).bitcast(BFloat16).to(Float32)
+                    totals = [totals[i] + fx.Float32(svals[i]) for i in range_constexpr(VEC)]
                 result = fx.Vector.from_elements(totals, Float32).to(BFloat16).bitcast(fx.Int32)
                 buffer_ops.buffer_store(
                     result, out_rsrc, out_index // fx.Int32(2), mask=ok)

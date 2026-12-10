@@ -63,6 +63,8 @@ def gemm2_compute_pipe(
     w2_nt=False,
     a_look=0,
     n_split=False,
+    expert=None,
+    a_aux=0,
 ):
     """gemm2_compute_v2 with the K loop unrolled at compile time (K = INTER_MAX).
 
@@ -108,6 +110,10 @@ def gemm2_compute_pipe(
     right by 8 * (wave % 2) so the MFMA's even scale byte select picks the
     same E8M0 byte the paired path uses: every output element sees the same A,
     B, scales and K order, so results are bitwise those of the paired path.
+    expert (wave-uniform i32): the expert of the unit instead of the
+    ``arg_eids`` load (shared experts). a_aux: cache-policy bits of the A and
+    A-scale LDS DMA (16 = sc1, device scope: shared-expert h1 written
+    write-through by another XCD in the same launch); 0 keeps the routed code.
     """
     assert a_dtype in ("fp8", "fp4") and BK == 256 and BM >= 32 and NW in (4, 8)
     assert aStages >= 2 and b_stages >= 2 and as_lds_off is not None
@@ -159,9 +165,12 @@ def gemm2_compute_pipe(
 
     m_block_idx = bx_i32 // num_n_blocks
     n_block_idx = bx_i32 - m_block_idx * num_n_blocks
-    eids_ptr = global_typed_ptr(arg_eids, T.i32)
-    e_idx = m_block_idx if eids_stride == 1 else m_block_idx * fx.Int32(eids_stride)
-    e = rocdl.readfirstlane(T.i32, eids_ptr[e_idx])
+    if const_expr(expert is None):
+        eids_ptr = global_typed_ptr(arg_eids, T.i32)
+        e_idx = m_block_idx if eids_stride == 1 else m_block_idx * fx.Int32(eids_stride)
+        e = rocdl.readfirstlane(T.i32, eids_ptr[e_idx])
+    else:
+        e = expert
     m_row = m_block_idx * BM
     a_row = m_row if explicit_a_row is None else fx.Int32(explicit_a_row)
     lane_div_16 = lane // 16
@@ -206,7 +215,7 @@ def gemm2_compute_pipe(
             fx.Int32(voff).ir_value(),
             fx.Int32(soff).ir_value(),
             fx.Int32(0).ir_value(),
-            aux=_ir.IntegerAttr.get(_ir.IntegerType.get_signless(32), 0),
+            aux=_ir.IntegerAttr.get(_ir.IntegerType.get_signless(32), int(a_aux)),
         )
 
     # A: one buffer descriptor per unit; one LDS DMA moves 64 lanes x 16 B.

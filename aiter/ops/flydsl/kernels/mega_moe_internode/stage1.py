@@ -551,7 +551,11 @@ def _compile_stage1(
         w1scale: fx.Int64,
         ntokens: fx.Int32,
         lds_raw=None,
+        shared_pre=None,
     ):
+        # shared_pre (single kernel, fused shared experts "pre"): called as
+        # shared_pre(lds_raw, generation) by every GMM1 compute CTA after its
+        # protocol roles, before the ready-queue loop (shared_experts.py).
         # Single fused kernel (group_ready, caller's LDS): Stage1 hands generation to Stage2.
         gen_lds = group_ready and lds_raw is not None
         ktrace.range_push("S1 kernel")
@@ -2784,6 +2788,8 @@ def _compile_stage1(
         if is_compute:
             if const_expr(not split_local):
                 _rq_pad_tails()
+            if const_expr(shared_pre is not None):
+                shared_pre(lds_raw, generation)
             # Claim job j and queue entry q=j//GNB. Wait for its generation marker, or
             # exit once global sealing confirms q exceeds the total groups. The mailbox
             # follows GMM1 LDS without overlapping the A ring.
@@ -3021,6 +3027,8 @@ def _compile_stage1(
     launch_stage1.xcd_inv_off = int(off("xcd_l2_inv"))
     launch_stage1.buffer_regions = buffer_regions
     launch_stage1.group_sync_tail = 4 * GR_N
+    # CTAs that run GMM1 (and the fused shared experts' "pre" drain).
+    launch_stage1.compute_ctas = int(worker_blocks) - N_NONCOMPUTE
     return launch_stage1
 
 

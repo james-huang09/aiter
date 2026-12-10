@@ -58,6 +58,24 @@ experts' weights on phy2log of the physical ids; every check also sends the
 same logical routing to all four replica policies ([REPLICA] lines)::
 
   --network m4 --redundant 8 --tpr-list 128 --fixtures eplb,random,hot-rank0,hot-rank0-rep
+
+--fused-shared-experts N (fused path only): the operator also gets N_MAX=max(N, 2)
+shared experts (random MXFP4 weights, the same on every rank) and every forward
+passes fused_shared_experts=N with random per-row shared weights. The reference
+adds an FP32 torch term per shared expert (dequantized MX x, W1, activation,
+requantization as the kernel does, W2, times the weight, rounded to BF16) to the
+MORI routed reference. The eager check also sends the same call as LOCAL_REPLICA
+input (topk+N columns, epr+N experts per rank) and requires a bitwise match.
+--shared-baseline picks what is timed instead of the fused kernel, each checked
+against the same reference::
+
+  fmoe     forward(N=0) + per-rank MXFP8 quant + aiter fused_moe over the N shared
+           experts (topk=N, INTERLEAVE w1) + add: what a caller does without fusion
+  replica  a second operator with topk+N and epr+N experts per rank, fed
+           LOCAL_REPLICA ids (the shared experts dispatched as local routes)
+
+  --network m4 --fused-quant a8w4 --paths fused --tpr-list 128 --fixtures eplb \\
+      --fused-shared-experts 2 [--shared-baseline fmoe|replica]
 """
 
 from __future__ import annotations
@@ -288,6 +306,20 @@ def parse_args(argv=None):
         type=int,
         help="explicit fused receive-route capacity; overflow aborts the GPU launch",
     )
+    p.add_argument(
+        "--fused-shared-experts",
+        type=int,
+        default=0,
+        help="N shared experts fused into the operator (forward(fused_shared_experts=N)); "
+        "0 = routed only",
+    )
+    p.add_argument(
+        "--shared-baseline",
+        choices=("none", "fmoe", "replica"),
+        default="none",
+        help="with --fused-shared-experts: time N=0 + fused_moe shared experts (fmoe) or "
+        "a topk+N LOCAL_REPLICA operator (replica) instead of the fused kernel",
+    )
     p.add_argument("--fmoe-csv", help="fused_moe tune table for the small-op baseline")
     p.add_argument(
         "--allow-tune-miss",
@@ -372,6 +404,13 @@ def parse_args(argv=None):
             p.error("--redundant takes logical routings: no permuted/file fixture")
     elif fixtures & {"hot-rank0-rep", "hot-rank0-eplb"}:
         p.error("the hot-rank0-rep/-eplb fixtures need --redundant")
+    if args.fused_shared_experts < 0:
+        p.error("--fused-shared-experts must be >= 0")
+    if args.fused_shared_experts:
+        if args.redundant or args.paths != {"fused"}:
+            p.error("--fused-shared-experts runs the fused path only, without --redundant")
+    elif args.shared_baseline != "none":
+        p.error("--shared-baseline needs --fused-shared-experts")
     # The CCO symmetric memory is pooled and only grows, so the largest window
     # goes first: TPR descending, eplb last within a TPR.
     args.fixtures = sorted(fixtures, key=lambda f: (f == "eplb", f))
@@ -1142,6 +1181,94 @@ def prepare_expert_weights(shape, logical_experts, device, *, seed):
     return Weights(*MegaMoEInternode.prepare_weights(w1q, w1s, w2q, w2s))
 
 
+def prepare_shared_weights(shape, n, device, *, seed):
+    """--fused-shared-experts: FP4 w1/w2 of n shared experts in the operator's
+    layouts (the same values on every rank), plus the gate/up interleaved w1
+    the fused_moe baseline reads."""
+    import torch
+
+    from aiter.ops.flydsl.kernels.mega_moe_internode import MegaMoEInternode
+    from aiter.ops.quant import per_1x32_f4_quant
+    from aiter.ops.shuffle import shuffle_scale_a16w4, shuffle_weight_a16w4
+
+    gens = [
+        torch.Generator(device=device).manual_seed(290_000 + 7919 * (1 + j) + seed - 1234)
+        for j in range(n)
+    ]
+
+    def draw(rows, cols, scale):
+        w = torch.empty((n, rows, cols), dtype=torch.bfloat16, device=device)
+        for i, g in enumerate(gens):
+            w[i].normal_(generator=g)
+        return w.mul_(scale)
+
+    w1q, w1s = per_1x32_f4_quant(draw(2 * shape.inter, shape.hidden, shape.hidden**-0.25),
+                                 shuffle=False)
+    w2q, w2s = per_1x32_f4_quant(draw(shape.hidden, shape.inter, shape.inter**-0.25),
+                                 shuffle=False)
+    w1g = shuffle_weight_a16w4(w1q, 16, True)
+    w1gs = shuffle_scale_a16w4(w1s, n, True)
+    torch.cuda.empty_cache()
+    return Weights(*MegaMoEInternode.prepare_weights(w1q, w1s, w2q, w2s), w1g, w1gs)
+
+
+def dense_mx_weights(weights, e, h, k):
+    """FP32 [e, 2k, h] w1 and [e, h, k] w2 from the operator's preshuffled MXFP4
+    weights and E8M0 scales (inverse of MegaMoEInternode.prepare_weights)."""
+    import torch
+
+    from aiter.utility.fp4_utils import e8m0_to_f32, mxfp4_to_f32
+
+    w1, s1, w2, s2 = (w.view(torch.uint8) for w in weights)
+    q1 = (
+        w1.reshape(e, 2 * k // 16, h // 64, 2, 16, 16)
+        .permute(0, 1, 4, 2, 3, 5)
+        .contiguous()
+        .reshape(e, 2 * k, h // 2)
+    )
+    q2 = (
+        w2.reshape(e, h // 16, k // 128, 4, 16, 16)
+        .permute(0, 1, 4, 2, 3, 5)
+        .contiguous()
+        .reshape(e, h, k // 2)
+    )
+    sc1 = (
+        s1.reshape(e * 2 * k // 32, h // 256, 4, 16, 2, 2)
+        .permute(0, 5, 3, 1, 4, 2)
+        .contiguous()
+        .reshape(e, 2 * k, h // 32)
+    )
+    sc2 = (
+        s2.reshape(e, h // 32, k // 256, 4, 16, 2, 2)
+        .permute(0, 1, 6, 4, 2, 5, 3)
+        .contiguous()
+        .reshape(e, h, k // 32)
+    )
+    return (
+        mxfp4_to_f32(q1) * e8m0_to_f32(sc1).repeat_interleave(32, dim=-1),
+        mxfp4_to_f32(q2) * e8m0_to_f32(sc2).repeat_interleave(32, dim=-1),
+    )
+
+
+def reference_activation(gate, up, activation, swiglu_limit, situ_beta, situ_linear_beta):
+    """The expert activation in FP32, as the kernels apply it."""
+    import torch
+
+    if activation == "situv2":
+        return (
+            situ_beta
+            * torch.tanh(gate / situ_beta)
+            * torch.sigmoid(gate)
+            * situ_linear_beta
+            * torch.tanh(up / situ_linear_beta)
+        )
+    if swiglu_limit > 0:
+        gate, up = gate.clamp(max=swiglu_limit), up.clamp(-swiglu_limit, swiglu_limit)
+    if activation == "swigluoai":
+        return gate * torch.sigmoid(1.702 * gate) * (up + 1.0)
+    return gate * torch.sigmoid(gate) * up
+
+
 def coalesce_reference_routes(ids, weights, *, experts_per_rank, num_experts):
     """Make expert IDs unique per token while keeping each expert's contribution.
 
@@ -1727,40 +1854,12 @@ class MoriSmallOp:
         cannot serve as a native A8 reference for this ABI. MORI retains
         dispatch/combine ownership; PyTorch checks the expert MLP arithmetic.
         """
-        from aiter.utility.fp4_utils import e8m0_to_f32, mxfp4_to_f32
+        from aiter.utility.fp4_utils import e8m0_to_f32
 
         torch, shape = self.torch, self.shape
         e, h, k = shape.local_experts, shape.hidden, shape.inter
         if not hasattr(self, "_reference_dense_weights"):
-            w1, s1, w2, s2 = (w.view(torch.uint8) for w in self.weights)
-            q1 = (
-                w1.reshape(e, 2 * k // 16, h // 64, 2, 16, 16)
-                .permute(0, 1, 4, 2, 3, 5)
-                .contiguous()
-                .reshape(e, 2 * k, h // 2)
-            )
-            q2 = (
-                w2.reshape(e, h // 16, k // 128, 4, 16, 16)
-                .permute(0, 1, 4, 2, 3, 5)
-                .contiguous()
-                .reshape(e, h, k // 2)
-            )
-            sc1 = (
-                s1.reshape(e * 2 * k // 32, h // 256, 4, 16, 2, 2)
-                .permute(0, 5, 3, 1, 4, 2)
-                .contiguous()
-                .reshape(e, 2 * k, h // 32)
-            )
-            sc2 = (
-                s2.reshape(e, h // 32, k // 256, 4, 16, 2, 2)
-                .permute(0, 1, 6, 4, 2, 5, 3)
-                .contiguous()
-                .reshape(e, h, k // 32)
-            )
-            self._reference_dense_weights = (
-                mxfp4_to_f32(q1) * e8m0_to_f32(sc1).repeat_interleave(32, dim=-1),
-                mxfp4_to_f32(q2) * e8m0_to_f32(sc2).repeat_interleave(32, dim=-1),
-            )
+            self._reference_dense_weights = dense_mx_weights(self.weights, e, h, k)
         w1, w2 = self._reference_dense_weights
         n = int(num_tokens.item()) if hasattr(num_tokens, "item") else int(num_tokens)
         x = dispatched[:n].float() * e8m0_to_f32(scales[:n]).repeat_interleave(
@@ -1774,23 +1873,9 @@ class MoriSmallOp:
             if row.numel() == 0:
                 continue
             gate, up = (x[row] @ w1[expert].T).chunk(2, dim=-1)
-            if shape.activation == "situv2":
-                activated = (
-                    self.situ_beta
-                    * torch.tanh(gate / self.situ_beta)
-                    * torch.sigmoid(gate)
-                    * self.situ_linear_beta
-                    * torch.tanh(up / self.situ_linear_beta)
-                )
-            else:
-                if self.swiglu_limit > 0:
-                    gate, up = gate.clamp(max=self.swiglu_limit), up.clamp(
-                        -self.swiglu_limit, self.swiglu_limit
-                    )
-                if shape.activation == "swigluoai":
-                    activated = gate * torch.sigmoid(1.702 * gate) * (up + 1.0)
-                else:
-                    activated = gate * torch.sigmoid(gate) * up
+            activated = reference_activation(
+                gate, up, shape.activation, self.swiglu_limit, self.situ_beta,
+                self.situ_linear_beta)
             aq, asc = self._quant_op(activated.bfloat16(), quant_mode="fp8")
             a = aq.float() * e8m0_to_f32(asc).repeat_interleave(32, dim=-1)
             values = ((a @ w2[expert].T) * weights[row, slot, None]).bfloat16().float()
@@ -2043,7 +2128,73 @@ class Runner:
             if smallop_a8w4
             else None
         )
+        # --fused-shared-experts: N_MAX shared experts bound, N used per call.
+        self.sh_n = args.fused_shared_experts
+        self.sh_weights = self._sh_dense = self._sh_wts = None
+        if self.sh_n:
+            self.sh_n_max = max(self.sh_n, 2)
+            self.sh_weights = prepare_shared_weights(
+                self.shape(1), self.sh_n_max, self.device, seed=args.seed)
         self.results = []
+
+    # ---- fused shared experts ---------------------------------------------
+
+    def fwd(self, op, x, wts, ids, **kw):
+        """op.forward with this run's shared experts (rows = x's rows)."""
+        if self.sh_n and getattr(op, "shared_n_max", 0):
+            kw.update(fused_shared_experts=self.sh_n, shared_wts=self._sh_wts[: x.shape[0]])
+        return op.forward(x, wts, ids, **kw)
+
+    def fwd_prequant(self, op, q, scales, wts, ids, **kw):
+        if self.sh_n and getattr(op, "shared_n_max", 0):
+            kw.update(fused_shared_experts=self.sh_n, shared_wts=self._sh_wts[: q.shape[0]])
+        return op.forward_prequant(q, scales, wts, ids, **kw)
+
+    def replica_routing(self, shape, ids, wts):
+        """LOCAL_REPLICA input: routed r*epr+x -> r*(epr+N)+x, then the N shared
+        experts as this rank's last N slots, their weights appended."""
+        torch, n, epr = self.torch, self.sh_n, shape.local_experts
+        slots = epr + n
+        q = torch.div(ids, epr, rounding_mode="floor")
+        routed = torch.where(ids >= 0, q * slots + ids - q * epr, ids)
+        sh = (self.rank * slots + epr + torch.arange(n, device=ids.device, dtype=ids.dtype))
+        rep_ids = torch.cat([routed, sh.expand(ids.shape[0], n)], dim=1).contiguous()
+        rep_wts = torch.cat([wts, self._sh_wts[: wts.shape[0]]], dim=1).contiguous()
+        return rep_ids, rep_wts
+
+    def shared_term(self, shape, x, quant):
+        """FP32 sum over j of bf16(w[:, j] * W2_j(requant(act(W1_j(MX x))))), j ascending."""
+        torch = self.torch
+        from aiter.ops.flydsl.kernels.mega_moe.quant import per_1x32_mx_quant
+        from aiter.utility.fp4_utils import e8m0_to_f32, mxfp4_to_f32
+
+        h, k = shape.hidden, shape.inter
+        if self._sh_dense is None:
+            self._sh_dense = dense_mx_weights(
+                (self.sh_weights.w1, self.sh_weights.w1_scale, self.sh_weights.w2,
+                 self.sh_weights.w2_scale), self.sh_n_max, h, k)
+        w1, w2 = self._sh_dense
+        rows = int(x.shape[0])
+        total = torch.zeros((rows, h), dtype=torch.float32, device=x.device)
+        if rows == 0:
+            return total
+        mode = "fp8" if quant == "a8w4" else "fp4"
+
+        def deq(q, s):
+            s = e8m0_to_f32(s.view(torch.uint8)[:, : q.shape[1] * (1 if mode == "fp8" else 2) // 32])
+            v = q.float() if mode == "fp8" else mxfp4_to_f32(q.view(torch.uint8))
+            return v * s.repeat_interleave(32, dim=-1)
+
+        xq, xs = per_1x32_mx_quant(x, quant_mode=mode)
+        xf = deq(xq, xs)
+        for j in range(self.sh_n):
+            gate, up = (xf @ w1[j].T).chunk(2, dim=-1)
+            act = reference_activation(
+                gate, up, shape.activation, self.net["swiglu_limit"], self.args.situ_beta,
+                self.args.situ_linear_beta)
+            aq, asc = per_1x32_mx_quant(act.bfloat16(), quant_mode=mode)
+            total += ((deq(aq, asc) @ w2[j].T) * self._sh_wts[:rows, j, None]).bfloat16().float()
+        return total
 
     def redundant_setup(self, fixture):
         """--redundant: (placement, physical weights, logical weights, logical mask)."""
@@ -2334,6 +2485,14 @@ class Runner:
                 MegaMoEInternode.required_vmm_bytes(**vmm_args, max_tok_per_rank=t)
                 for t in args.tprs
             )
+            if args.shared_baseline == "replica":
+                # The LOCAL_REPLICA operator: topk+N, epr+N experts per rank.
+                rep_args = dict(vmm_args, experts=shape.experts + EP_SIZE * self.sh_n,
+                                topk=shape.topk + self.sh_n)
+                vmm += sum(
+                    MegaMoEInternode.required_vmm_bytes(**rep_args, max_tok_per_rank=t)
+                    for t in args.tprs
+                )
             # Above TPR 1024 the operator places rail regions in several windows.
             self.comm = PooledCommunicator(
                 self.rank,
@@ -2366,6 +2525,16 @@ class Runner:
                 comm_quant=args.comm_quant,
                 communicator=self.comm,
                 max_recv_routes_per_rank=args.max_recv_routes_per_rank,
+                **(
+                    {}
+                    if not self.sh_n
+                    else {
+                        "shared_w1": self.sh_weights.w1,
+                        "shared_w1_scale": self.sh_weights.w1_scale,
+                        "shared_w2": self.sh_weights.w2,
+                        "shared_w2_scale": self.sh_weights.w2_scale,
+                    }
+                ),
             )
             need = MegaMoEInternode.required_vmm_bytes(
                 **vmm_args, max_tok_per_rank=shape.tokens
@@ -2424,15 +2593,34 @@ class Runner:
         coalesce = fixture == "permuted"
         graph = None
         do_check = args.check
+        baseline = args.shared_baseline if self.sh_n else "none"
+        rep_op = None
+        refresh = lambda: None  # re-derives baseline inputs after a routing change
+        if self.sh_n:
+            g = torch.Generator(device=device).manual_seed(args.seed + 31 + self.rank)
+            self._sh_wts = (
+                torch.rand((shape.tokens, self.sh_n), generator=g, device=device) + 0.5
+            ).contiguous()
+            res["shared"] = {"n": self.sh_n, "n_max": op.shared_n_max,
+                             "baseline": baseline,
+                             "mode": op._shared_mode() if baseline == "none" else None}
         try:
-            call = lambda: op.forward(
+            call = lambda: self.fwd(
+                op,
                 shared.x[:tokens],
                 shared.route_weights[:tokens],
                 shared.topk_ids[:tokens],
             )
+            if baseline == "fmoe":
+                call, refresh = self.shared_fmoe_call(op, shape, shared, tokens)
+            elif baseline == "replica":
+                rep_op, call, refresh = self.shared_replica_op(op, shape, shared, tokens)
 
-            def ref_forward():
+            def ref_forward(routed_only=False):
                 out = reference.forward(coalesce_duplicates=coalesce)[:tokens].clone()
+                if self.sh_n and not routed_only:
+                    out = (out.float() + self.shared_term(
+                        shape, shared.x[:tokens], args.fused_quant)).bfloat16()
                 torch.cuda.synchronize(device)
                 dist.barrier()
                 return out
@@ -2458,6 +2646,9 @@ class Runner:
                     res["replica"] = self.replica_check(
                         op, shared, expected, eager, tokens, checks
                     )
+                if self.sh_n and baseline == "none":
+                    self.shared_checks(op, shape, shared, tokens, eager, checks,
+                                       lambda: ref_forward(routed_only=True))
             graph, out = capture_graph(torch, dist, call, device)
             self.log("[FUSED_CHECK] graph captured")
 
@@ -2487,14 +2678,16 @@ class Runner:
                         original_ids,
                     )
                 )
+                refresh()
                 replay_vs("swapped_routing", ref_forward(), thr)
                 shared.topk_ids.copy_(original_ids)
+                refresh()
                 replay_vs("restored_routing", eager, 1e-2)
             ok = all(c["ok"] for c in checks)
             if do_check:
                 self.out_hash("eager", eager)
             rs_n = int(os.environ.get("MEGAMOE_TEST_REPLAY_SAFETY", "0"))
-            if ok and do_check and rs_n > 0:
+            if ok and do_check and rs_n > 0 and baseline == "none":
                 self.replay_safety(op, shared, graph, out, eager, tokens, rs_n, checks)
                 ok = all(c["ok"] for c in checks)
             if ok:
@@ -2503,7 +2696,8 @@ class Runner:
                 self.log("[FUSED_CHECK] timing done")
                 if do_check:
                     replay_vs("after_timing", eager, 1e-2)
-                    self.check_variable_rows(op, shared, res)
+                    if baseline == "none":
+                        self.check_variable_rows(op, shared, res)
                     ok = all(c["ok"] for c in checks)
             res["ok"] = ok
             if self.rank == 0 and self.guard:
@@ -2521,9 +2715,121 @@ class Runner:
             graph = None  # free the graph before the operator's window
             torch.cuda.synchronize(device)
             dist.barrier()
+            if rep_op is not None:
+                rep_op.close()
             if not reuse_op:
                 op.close()
         return res
+
+    def shared_checks(self, op, shape, shared, tokens, eager, checks, routed_ref):
+        """The same call as LOCAL_REPLICA input (bitwise), then N=0 on the same
+        instance (routed reference) and back to N (bitwise)."""
+        torch, dist, dev = self.torch, self.dist, self.device
+        x, w, ids = (shared.x[:tokens], shared.route_weights[:tokens],
+                     shared.topk_ids[:tokens])
+
+        def bitwise(label, a, b):
+            same = torch.tensor(int(torch.equal(a.view(torch.int16), b.view(torch.int16))),
+                                dtype=torch.int64)
+            dist.all_reduce(same, op=dist.ReduceOp.MIN)
+            checks.append({"label": label, "rel_l2": float(1 - same.item()),
+                           "threshold": 0.5, "ok": bool(same.item())})
+            self.log(f"[SHARED] {label} bitwise={bool(same.item())}")
+
+        rep_ids, rep_wts = self.replica_routing(shape, ids, w)
+        got = op.forward(x, rep_wts, rep_ids, fused_shared_experts=self.sh_n).clone()
+        torch.cuda.synchronize(dev)
+        bitwise("shared_replica_input_vs_eager", got, eager)
+        expected_routed = routed_ref()
+        n0 = op.forward(x, w, ids).clone()
+        torch.cuda.synchronize(dev)
+        checks.append(self.rel_l2("shared_n0_vs_routed_ref", expected_routed, n0,
+                                  self.args.rel_l2_threshold))
+        back = self.fwd(op, x, w, ids).clone()
+        torch.cuda.synchronize(dev)
+        bitwise("shared_n_after_n0_vs_eager", back, eager)
+        self.out_hash("shared_n0", n0)
+
+    def shared_fmoe_call(self, op, shape, shared, tokens):
+        """--shared-baseline fmoe: forward(N=0), then the N shared experts with
+        aiter fused_moe on this rank's rows (MXFP8 x, INTERLEAVE w1), added."""
+        import aiter
+        from aiter.fused_moe import fused_moe
+        from aiter.ops.flydsl.kernels.mega_moe.quant import per_1x32_mx_quant
+        from aiter.ops.flydsl.moe_common import GateMode
+
+        torch, n = self.torch, self.sh_n
+        if self.args.fused_quant != "a8w4":
+            raise ValueError("--shared-baseline fmoe is implemented for a8w4")
+        sw = self.sh_weights
+
+        def first_n(t):
+            # Expert-major layouts: the first N of the bound N_MAX experts.
+            return t[: t.shape[0] * n // self.sh_n_max]
+
+        # The same tensors the a8w4 small-op hands fused_moe (MoriSmallOp).
+        w1, w1s, w2, w2s = (first_n(t) for t in (sw.w1_gate_up, sw.w1_gate_up_scale,
+                                                 sw.w2, sw.w2_scale))
+        sh_ids = (torch.arange(n, dtype=torch.int32, device=self.device)
+                  .expand(tokens, n).contiguous())
+        act = {"swigluoai": aiter.ActivationType.Swiglu,
+               "situv2": aiter.ActivationType.Situv2}.get(shape.activation,
+                                                         aiter.ActivationType.Silu)
+        sh_wts = self._sh_wts[:tokens]
+
+        def call():
+            routed = op.forward(shared.x[:tokens], shared.route_weights[:tokens],
+                                shared.topk_ids[:tokens])
+            if tokens == 0:
+                return routed
+            xq, xs = per_1x32_mx_quant(shared.x[:tokens], quant_mode="fp8")
+            sh = fused_moe(
+                xq, w1, w2, sh_wts, sh_ids, None, activation=act,
+                quant_type=aiter.QuantType.per_1x32, doweight_stage1=False,
+                w1_scale=w1s, w2_scale=w2s, a1_scale=xs, dtype=torch.bfloat16,
+                swiglu_limit=float(self.net["swiglu_limit"]),
+                gate_mode=GateMode.INTERLEAVE.value)
+            return routed + sh
+
+        return call, lambda: None
+
+    def shared_replica_op(self, op, shape, shared, tokens):
+        """--shared-baseline replica: an operator with topk+N and epr+N experts per
+        rank (the shared experts' weights appended to each rank's routed ones),
+        fed LOCAL_REPLICA ids; returns (operator, call, refresh)."""
+        from aiter.ops.flydsl.kernels.mega_moe_internode import MegaMoEInternode
+
+        torch, n, args = self.torch, self.sh_n, self.args
+        w, sw = shared.prepared_weights, self.sh_weights
+        h, k = shape.hidden, shape.inter
+        per = (2 * k * h // 2, 2 * k * (h // 32), h * k // 2, h * (k // 32))
+        cat = [
+            torch.cat([a.view(torch.uint8).view(-1),
+                       b.view(torch.uint8).view(-1)[: n * p]]).contiguous()
+            for a, b, p in zip((w.w1, w.w1_scale, w.w2, w.w2_scale),
+                               (sw.w1, sw.w1_scale, sw.w2, sw.w2_scale), per)
+        ]
+        rep_op = MegaMoEInternode(
+            rank=self.rank, world_size=EP_SIZE, gpus_per_node=GPUS_PER_NODE,
+            model_dim=h, inter_dim=k, experts=shape.experts + EP_SIZE * n,
+            topk=shape.topk + n, quant=args.fused_quant, w1=cat[0], w1_scale=cat[1],
+            w2=cat[2], w2_scale=cat[3], max_tok_per_rank=shape.tokens,
+            swiglu_limit=self.net["swiglu_limit"], act=shape.activation,
+            situ_beta=args.situ_beta, situ_linear_beta=args.situ_linear_beta,
+            comm_quant=args.comm_quant, communicator=self.comm,
+            max_recv_routes_per_rank=args.max_recv_routes_per_rank,
+        )
+        rep_ids, rep_wts = self.replica_routing(
+            shape, shared.topk_ids[:tokens], shared.route_weights[:tokens])
+
+        def refresh():
+            i, ww = self.replica_routing(
+                shape, shared.topk_ids[:tokens], shared.route_weights[:tokens])
+            rep_ids.copy_(i)
+            rep_wts.copy_(ww)
+
+        call = lambda: rep_op.forward(shared.x[:tokens], rep_wts, rep_ids)
+        return rep_op, call, refresh
 
     def replica_check(self, op, shared, expected, eager, tokens, checks):
         """--redundant: the same logical routing sent to every replica policy.
@@ -2633,7 +2939,7 @@ class Runner:
 
         def eager_of(rows, k):
             set_state(k)
-            e = op.forward(x[:rows], wts[:rows], ids[:rows]).clone()
+            e = self.fwd(op, x[:rows], wts[:rows], ids[:rows]).clone()
             torch.cuda.synchronize(dev)
             self.out_hash(f"eager_rows{rows}_s{k}", e)
             return e
@@ -2685,7 +2991,7 @@ class Runner:
         for rows in (op.mtpr * 3 // 4, op.mtpr, op.mtpr // 2):
             e = [eager_of(rows, 0), eager_of(rows, 1)]
             set_state(0)
-            call = lambda r=rows: op.forward(x[:r], wts[:r], ids[:r])
+            call = lambda r=rows: self.fwd(op, x[:r], wts[:r], ids[:r])
             g, o = capture_graph(torch, dist, call, dev)
             variants.append((g, o, e))
         # Row count cycles with period 3, input state with period 2.
@@ -2721,9 +3027,9 @@ class Runner:
         x[:tokens].copy_(shared.x[:tokens])
         ids[:tokens].copy_(shared.topk_ids[:tokens])
         weights[:tokens].copy_(shared.route_weights[:tokens])
-        expected = op.forward(x, weights, ids, slice_output=False).clone()
-        actual = op.forward(
-            x[:tokens], weights[:tokens], ids[:tokens], slice_output=False
+        expected = self.fwd(op, x, weights, ids, slice_output=False).clone()
+        actual = self.fwd(
+            op, x[:tokens], weights[:tokens], ids[:tokens], slice_output=False
         )
         torch.cuda.synchronize(self.device)
         res["checks"].append(
@@ -2734,11 +3040,11 @@ class Runner:
         for label, call in (
             (
                 "variable_rows",
-                lambda: op.forward(x[:tokens], weights[:tokens], ids[:tokens]),
+                lambda: self.fwd(op, x[:tokens], weights[:tokens], ids[:tokens]),
             ),
             (
                 "variable_rows_prequant",
-                lambda: op.forward_prequant(q, scales, weights[:tokens], ids[:tokens]),
+                lambda: self.fwd_prequant(op, q, scales, weights[:tokens], ids[:tokens]),
             ),
         ):
             graph, out = capture_graph(torch, dist, call, self.device)
@@ -2761,13 +3067,14 @@ class Runner:
         for label, call in (
             (
                 "all_empty_rows",
-                lambda: op.forward(
-                    empty_x, empty_weights, empty_ids, slice_output=False
+                lambda: self.fwd(
+                    op, empty_x, empty_weights, empty_ids, slice_output=False
                 ),
             ),
             (
                 "all_empty_rows_prequant",
-                lambda: op.forward_prequant(
+                lambda: self.fwd_prequant(
+                    op,
                     empty_q,
                     empty_scales,
                     empty_weights,

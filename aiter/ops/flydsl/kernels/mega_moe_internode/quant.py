@@ -42,17 +42,29 @@ def rail_record_layout(hidden: int, topk: int, activation_dtype: str = "fp4"):
 
 
 def build_rail_record_quant(
-    hidden: int, topk: int, activation_dtype: str = "fp4", pad_tokens: int = 0
+    hidden: int, topk: int, activation_dtype: str = "fp4", pad_tokens: int = 0,
+    replica: int = 0, epr: int = 0,
 ):
+    """``replica`` > 0 (fused shared experts, ATOM LOCAL_REPLICA input): the
+    caller's ids / weights have ``topk + replica`` columns, routed ids numbered
+    with ``epr + replica`` experts per rank. The record gets the first ``topk``
+    columns with ids renumbered to ``epr`` per rank, and the last ``replica``
+    weights go to ``shared_wts`` [m, replica] (an extra kernel argument)."""
     if hidden % GROUP:
         raise ValueError(f"hidden must be a multiple of {GROUP}")
     if pad_tokens < 0:
         raise ValueError("pad_tokens must be nonnegative")
+    replica, epr = int(replica), int(epr)
+    if replica < 0 or (replica and epr <= 0):
+        raise ValueError("replica needs a positive epr")
     scale_n = hidden // GROUP
-    if scale_n < 2 * topk:
-        # The first 2*topk group threads of each token also write its ids and weights.
-        raise ValueError(f"hidden / {GROUP} must be at least 2 * topk")
+    if scale_n < 2 * topk + replica:
+        # The first 2*topk (+replica) group threads of each token also write its
+        # ids and weights (and shared weights).
+        raise ValueError(f"hidden / {GROUP} must be at least 2 * topk + replica")
     rec, off_q, off_s, off_i, off_w = rail_record_layout(hidden, topk, activation_dtype)
+    in_k = topk + replica
+    slots = epr + replica
 
     inv_max_bits = (
         _FP8_E4M3_INV_MAX_POS_BITS
@@ -60,19 +72,8 @@ def build_rail_record_quant(
         else _FP4_INV_MAX_POS_BITS
     )
 
-    @flyc.kernel(
-        name=(
-            f"per_1x32_mx_quant_{activation_dtype}_n{hidden}_railrec_k{topk}_r{rec}"
-            + (f"_pad{pad_tokens}" if pad_tokens else "")
-        )
-    )
-    def rec_quant_kernel(
-        x: fx.Int64,
-        topk_ids: fx.Int64,
-        route_weights: fx.Int64,
-        out: fx.Int64,
-        m: fx.Int32,
-    ):
+    @flyc.jit
+    def rec_quant_body(x, topk_ids, route_weights, out, m, shared_wts=None):
         group_id = fx.Int32(fx.block_idx.x) * fx.Int32(BLOCK) + fx.Int32(
             fx.thread_idx.x
         )
@@ -165,15 +166,27 @@ def build_rail_record_quant(
                 # The first 2*topk group threads per token also write IDs and weights into the record.
                 if gi < fx.Int32(topk):
                     ids_buf = ptr_buf_tensor(topk_ids, fx.Int32)
-                    out_meta[(rec_base + fx.Int32(off_i)) // fx.Int32(4) + gi] = (
-                        ids_buf[token * fx.Int32(topk) + gi]
-                    )
+                    eid = ids_buf[token * fx.Int32(in_k) + gi]
+                    if const_expr(replica > 0):
+                        # LOCAL_REPLICA r*(epr+N)+x -> r*epr+x; -1 stays.
+                        eid = fx.Int32(eid)
+                        q = eid // fx.Int32(slots)
+                        eid = (eid < fx.Int32(0)).select(
+                            eid, q * fx.Int32(epr) + (eid - q * fx.Int32(slots)))
+                    out_meta[(rec_base + fx.Int32(off_i)) // fx.Int32(4) + gi] = eid
                 if (gi >= fx.Int32(topk)) & (gi < fx.Int32(2 * topk)):
                     weights_buf = ptr_buf_tensor(route_weights, fx.Int32)
                     weight_slot = gi - fx.Int32(topk)
                     out_meta[
                         (rec_base + fx.Int32(off_w)) // fx.Int32(4) + weight_slot
-                    ] = weights_buf[token * fx.Int32(topk) + weight_slot]
+                    ] = weights_buf[token * fx.Int32(in_k) + weight_slot]
+                if const_expr(replica > 0):
+                    if (gi >= fx.Int32(2 * topk)) & (gi < fx.Int32(2 * topk + replica)):
+                        weights_buf = ptr_buf_tensor(route_weights, fx.Int32)
+                        sh_buf = ptr_buf_tensor(shared_wts, fx.Int32)
+                        sj = gi - fx.Int32(2 * topk)
+                        sh_buf[token * fx.Int32(replica) + sj] = (
+                            weights_buf[token * fx.Int32(in_k) + fx.Int32(topk) + sj])
 
             if const_expr(pad_tokens > 0):
                 if token < m:
@@ -210,6 +223,33 @@ def build_rail_record_quant(
             else:
                 write_live_record()
 
+    name = (
+        f"per_1x32_mx_quant_{activation_dtype}_n{hidden}_railrec_k{topk}_r{rec}"
+        + (f"_pad{pad_tokens}" if pad_tokens else "")
+        + (f"_rep{replica}e{epr}" if replica else "")
+    )
+
+    @flyc.kernel(name=name)
+    def rec_quant_kernel(
+        x: fx.Int64,
+        topk_ids: fx.Int64,
+        route_weights: fx.Int64,
+        out: fx.Int64,
+        m: fx.Int32,
+    ):
+        rec_quant_body(x, topk_ids, route_weights, out, m)
+
+    @flyc.kernel(name=name)
+    def rec_quant_rep_kernel(
+        x: fx.Int64,
+        topk_ids: fx.Int64,
+        route_weights: fx.Int64,
+        out: fx.Int64,
+        m: fx.Int32,
+        shared_wts: fx.Int64,
+    ):
+        rec_quant_body(x, topk_ids, route_weights, out, m, shared_wts)
+
     @flyc.jit
     def launch(
         x: fx.Int64,
@@ -224,17 +264,35 @@ def build_rail_record_quant(
             grid=(fx.Int64(grid_blocks), 1, 1), block=(BLOCK, 1, 1), stream=stream
         )
 
-    launch.layout = (rec, off_q, off_s, off_i, off_w)
-    return launch
+    @flyc.jit
+    def launch_rep(
+        x: fx.Int64,
+        topk_ids: fx.Int64,
+        route_weights: fx.Int64,
+        out: fx.Int64,
+        m: fx.Int32,
+        grid_blocks: fx.Int32,
+        shared_wts: fx.Int64,
+        stream: fx.Stream,
+    ):
+        rec_quant_rep_kernel(x, topk_ids, route_weights, out, m, shared_wts).launch(
+            grid=(fx.Int64(grid_blocks), 1, 1), block=(BLOCK, 1, 1), stream=stream
+        )
+
+    result = launch_rep if replica else launch
+    result.layout = (rec, off_q, off_s, off_i, off_w)
+    return result
 
 
 _CACHE = {}
 
 
 def get_rail_record_quant(
-    hidden: int, topk: int, activation_dtype: str = "fp4", pad_tokens: int = 0
+    hidden: int, topk: int, activation_dtype: str = "fp4", pad_tokens: int = 0,
+    replica: int = 0, epr: int = 0,
 ):
-    key = (int(hidden), int(topk), activation_dtype, int(pad_tokens))
+    key = (int(hidden), int(topk), activation_dtype, int(pad_tokens), int(replica),
+           int(epr) if replica else 0)
     if key not in _CACHE:
         _CACHE[key] = build_rail_record_quant(*key)
     return _CACHE[key]
