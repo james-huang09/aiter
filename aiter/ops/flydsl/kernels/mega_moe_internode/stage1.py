@@ -60,7 +60,7 @@ from .gemm import (
     _bm_constants,
     _gemm1_body,
 )
-from .layout import MAX_FUSED_TOKENS_PER_RANK, Stage1ArenaLayout
+from .layout import MAX_FUSED_TOKENS_PER_RANK, Stage1ArenaLayout, dispatch_ready_chunks
 
 BK = 256
 CCO_TICKET = 0
@@ -490,6 +490,22 @@ def _compile_stage1(
     # spins (SPIN_FENCE, no L1S); otherwise the serial spins are kept.
     SEAL_PAR = (os.environ.get("MEGAMOE_INTERNODE_SEAL_PAR", "1") != "0"
                 and SPIN_FENCE and not L1S)
+    # DCH: rail dispatch in S chunk-major pieces per QP, each with its own ready
+    # word and doorbell (layout.dispatch_ready_chunks). Remote fanout waits per
+    # chunk instead of for the whole transfer, so it overlaps the rail. Two nodes,
+    # one ready word per QP (num_qp == RAIL_QPS) only.
+    DCH = 1
+    if NODES == 2 and layout.num_qp == RAIL_QPS:
+        DCH = dispatch_ready_chunks(MAX_TOKENS, layout.num_qp)
+        if layout.region("remote_chunk_ready").shape[1] < DCH:
+            DCH = 1
+    # EDB: the dispatch data PUT rings its own doorbell (immediate) instead of
+    # waiting for the ready-word post and flush (each GDA call is 3-8 us here,
+    # ktrace crit_kt2), so the NIC starts on the data earlier. The ready word is
+    # still posted after it on the same QP and released by the flush.
+    EDB = os.environ.get("MEGAMOE_INTERNODE_EDB", "0") != "0"
+    DCH_CT = MAX_TOKENS // DCH  # tokens per chunk
+    DCH_QT = DCH_CT // RAIL_QPS  # tokens per (chunk, QP)
     kernel_name = (
         f"megamoe_stage1_{activation}"
         + (
@@ -522,6 +538,8 @@ def _compile_stage1(
         + ("_l1s" if L1S else "")
         + ("_sf" if SPIN_FENCE else "")
         + ("_spar" if SEAL_PAR else "")
+        + (f"_dch{DCH}" if DCH > 1 else "")
+        + ("_edb" if EDB else "")
         + ("_c1" if buffer_regions else "")
         + (
             f"_vl{gda_peer_stride}l{gda_peer_lane}b{lsa_peer_base}"
@@ -763,44 +781,88 @@ def _compile_stage1(
                         )
                 ktrace.range_pop()
                 ktrace.range_push("S1 data post", fx.Int32(remote_node * RAIL_QPS) + post_qp)
-                rows = fx.Int32((MAX_TOKENS + RAIL_QPS - 1) // RAIL_QPS)
-                r0 = post_qp * rows
-                left = ntokens - r0
-                left = (left > fx.Int32(0)).select(left, fx.Int32(0))
-                nr = (left < rows).select(left, rows)
-                if nr > fx.Int32(0):
-                    _rail.put(
-                        dev_comm,
-                        post_qp,
-                        fx.Int32(remote_node),
-                        window_handle("remote_dispatch_rx"),
-                        peer_window_off("remote_dispatch_rx", remote_node)
-                        + fx.Int64(r0 * fx.Int32(REC_BYTES)),
-                        window_handle("dispatch_staging"),
-                        src_base + fx.Int64(r0 * fx.Int32(REC_BYTES)),
-                        fx.Int64(nr * fx.Int32(REC_BYTES)),
-                        aggregate=True,
-                    )
-                # Consumers wait only for chunk 0's num_qp ready words. Each QP publishes at
-                # least one ready word after its ordered data writes, so all data has arrived.
-                # Ready words w = post_qp + k*RAIL_QPS: a runtime offset keeps one
-                # put_value body per k (testing post_qp == w % RAIL_QPS for every w
-                # inlined num_qp bodies, ~3k instructions at TPR128, of which
-                # only num_qp/RAIL_QPS run).
-                for k in range_constexpr((layout.num_qp + RAIL_QPS - 1) // RAIL_QPS):
-                    w = post_qp + fx.Int32(k * RAIL_QPS)
-                    if w < fx.Int32(layout.num_qp):
+                if const_expr(DCH > 1):
+                    # DCH: chunk c = tokens [c*DCH_CT, (c+1)*DCH_CT); this QP sends its
+                    # DCH_QT-token quarter of each chunk, then chunk c's ready word
+                    # (row c), then rings the doorbell so the NIC starts on chunk 0
+                    # while later chunks are posted. Same per-QP order (data, then its
+                    # ready word) as the single-chunk post. Empty pieces still post their
+                    # ready word. wait() on the last request covers the earlier ones
+                    # (quietUntil drains the CQ up to that snapshot).
+                    request = fx.Int64(0)
+                    for c in range_constexpr(DCH):
+                        r0 = fx.Int32(c * DCH_CT) + post_qp * fx.Int32(DCH_QT)
+                        left = ntokens - r0
+                        left = (left > fx.Int32(0)).select(left, fx.Int32(0))
+                        nr = (left < fx.Int32(DCH_QT)).select(left, fx.Int32(DCH_QT))
+                        if nr > fx.Int32(0):
+                            _rail.put(
+                                dev_comm,
+                                post_qp,
+                                fx.Int32(remote_node),
+                                window_handle("remote_dispatch_rx"),
+                                peer_window_off("remote_dispatch_rx", remote_node)
+                                + fx.Int64(r0 * fx.Int32(REC_BYTES)),
+                                window_handle("dispatch_staging"),
+                                src_base + fx.Int64(r0 * fx.Int32(REC_BYTES)),
+                                fx.Int64(nr * fx.Int32(REC_BYTES)),
+                                aggregate=not EDB,
+                            )
                         _rail.put_value(
                             dev_comm,
                             post_qp,
                             fx.Int32(remote_node),
                             window_handle("remote_chunk_ready"),
                             peer_window_off("remote_chunk_ready", remote_node)
-                            + fx.Int64(w) * fx.Int64(8),
+                            + fx.Int64(fx.Int32(c * layout.num_qp) + post_qp) * fx.Int64(8),
                             generation,
                             aggregate=True,
                         )
-                request = _rail.flush_async(dev_comm, post_qp, fx.Int32(remote_node))
+                        request = _rail.flush_async(dev_comm, post_qp, fx.Int32(remote_node))
+                        ktrace.mark("S1 post chunk", fx.Int32(c * RAIL_QPS) + post_qp)
+                else:
+                    rows = fx.Int32((MAX_TOKENS + RAIL_QPS - 1) // RAIL_QPS)
+                    r0 = post_qp * rows
+                    left = ntokens - r0
+                    left = (left > fx.Int32(0)).select(left, fx.Int32(0))
+                    nr = (left < rows).select(left, rows)
+                    ktrace.mark("S1 post p0", post_qp)
+                    if nr > fx.Int32(0):
+                        _rail.put(
+                            dev_comm,
+                            post_qp,
+                            fx.Int32(remote_node),
+                            window_handle("remote_dispatch_rx"),
+                            peer_window_off("remote_dispatch_rx", remote_node)
+                            + fx.Int64(r0 * fx.Int32(REC_BYTES)),
+                            window_handle("dispatch_staging"),
+                            src_base + fx.Int64(r0 * fx.Int32(REC_BYTES)),
+                            fx.Int64(nr * fx.Int32(REC_BYTES)),
+                            aggregate=not EDB,
+                        )
+                    ktrace.mark("S1 post p1 put", post_qp)
+                    # Consumers wait only for chunk 0's num_qp ready words. Each QP publishes at
+                    # least one ready word after its ordered data writes, so all data has arrived.
+                    # Ready words w = post_qp + k*RAIL_QPS: a runtime offset keeps one
+                    # put_value body per k (testing post_qp == w % RAIL_QPS for every w
+                    # inlined num_qp bodies, ~3k instructions at TPR128, of which
+                    # only num_qp/RAIL_QPS run).
+                    for k in range_constexpr((layout.num_qp + RAIL_QPS - 1) // RAIL_QPS):
+                        w = post_qp + fx.Int32(k * RAIL_QPS)
+                        if w < fx.Int32(layout.num_qp):
+                            _rail.put_value(
+                                dev_comm,
+                                post_qp,
+                                fx.Int32(remote_node),
+                                window_handle("remote_chunk_ready"),
+                                peer_window_off("remote_chunk_ready", remote_node)
+                                + fx.Int64(w) * fx.Int64(8),
+                                generation,
+                                aggregate=True,
+                            )
+                    ktrace.mark("S1 post p2 val", post_qp)
+                    request = _rail.flush_async(dev_comm, post_qp, fx.Int32(remote_node))
+                    ktrace.mark("S1 post p3 flush", post_qp)
                 if lane == fx.Int32(0):
                     comm.store_i64_global_system(
                         peer_local_addr("remote_chunk_request", remote_node)
@@ -1005,9 +1067,10 @@ def _compile_stage1(
                 # rail_soa publishes only chunk 0 ready words.
                 ktrace.range_push("wait:s1 rail ready", fx.Int32(remote_node))
                 if lane == fx.Int32(0):
+                    # DCH: the last chunk's word; RC order puts every earlier chunk before it.
                     _spin(
                         peer_local_addr("remote_chunk_ready", remote_node)
-                        + fx.Int64(qp) * fx.Int64(8),
+                        + fx.Int64(qp + (DCH - 1) * layout.num_qp) * fx.Int64(8),
                         generation,
                     )
                 _cta_acquire()
@@ -1340,6 +1403,7 @@ def _compile_stage1(
             remote=False,
             resv_last=None,
             resv_n=None,
+            tok_end=None,
         ):
             # rs describes REC_BYTES-byte AoS records; batch token IDs are tok0+r*tstride.
             # In split_local, remote=True uses expert_count/map's [LE,2LE) half, counting
@@ -1358,6 +1422,9 @@ def _compile_stage1(
             slot = tx % fx.Int32(TOPK)
             tok = tok0 + r * tstride
             live = tok < ntokens
+            if const_expr(tok_end is not None):
+                # DCH: rows past this chunk belong to a later (maybe unlanded) chunk.
+                live = live & (tok < tok_end)
             if const_expr(_GB_LANES < THREADS):
                 # Extra threads with r == _GB_NB point into the next batch and must be invalidated.
                 live = live & (tx < fx.Int32(_GB_LANES))
@@ -2203,41 +2270,93 @@ def _compile_stage1(
             else:
                 for remote_index in range_constexpr(NODES - 1):
                     remote_node = RECV_ORDER[remote_index]
-                    # One flush publishes all dispatch chunks together; wait once per CTA.
-                    ktrace.range_push("wait:s1 fan2 rail ready", fx.Int32(remote_node))
-                    if (tx < fx.Int32(layout.num_qp)) & (
-                        fan_wshard < fx.Int32(F2S if F2S else 1 << 20)
-                    ):
-                        _spin(
-                            peer_local_addr("remote_chunk_ready", remote_node)
-                            + fx.Int64(tx) * fx.Int64(8),
-                            generation,
+                    if const_expr(DCH > 1):
+                        # DCH: route chunk c as soon as its num_qp ready words (row c) have
+                        # landed; chunk c's tokens are [c*DCH_CT, (c+1)*DCH_CT). Every
+                        # working shard (wshard < fanout_ctas_per_dest <= 31 < DCH_CT) has a
+                        # batch in every chunk, so the last chunk's last batch reports.
+                        f2_rx_rs = buffer_ops.create_buffer_resource_from_addr(
+                            peer_local_addr("remote_dispatch_rx", remote_node)
                         )
-                    _cta_acquire()
-                    ktrace.range_pop()
-                    ktrace.range_push("S1 remote fanout", fx.Int32(remote_node))
-                    for token in range(
-                        fan_wshard, f2_end, f2_stride * fx.Int32(_GB_NB)
-                    ):
-                        _route_gbatch(
-                            buffer_ops.create_buffer_resource_from_addr(
-                                peer_local_addr("remote_dispatch_rx", remote_node)
-                            ),
-                            token,
-                            f2_stride,
-                            dest,
-                            fx.Int32(
-                                (remote_node * GPUS_PER_NODE + local_rank) * MAX_TOKENS
-                            ),
-                            remote=True,
-                            resv_last=(
-                                token + f2_stride * fx.Int32(_GB_NB) >= f2_end
-                                if tile_ready and remote_node == RECV_ORDER[-1]
-                                else None
-                            ),
-                            resv_n=fan_stride,
-                        )
-                    ktrace.range_pop()
+                        for c in range_constexpr(DCH):
+                            ktrace.range_push("wait:s1 fan2 rail ready", fx.Int32(c))
+                            if (tx < fx.Int32(layout.num_qp)) & (
+                                fan_wshard < fx.Int32(F2S if F2S else 1 << 20)
+                            ):
+                                _spin(
+                                    peer_local_addr("remote_chunk_ready", remote_node)
+                                    + fx.Int64(tx + fx.Int32(c * layout.num_qp))
+                                    * fx.Int64(8),
+                                    generation,
+                                )
+                            _cta_acquire()
+                            ktrace.range_pop()
+                            ktrace.range_push("S1 remote fanout", fx.Int32(c))
+                            c_end = (f2_end < fx.Int32((c + 1) * DCH_CT)).select(
+                                f2_end, fx.Int32((c + 1) * DCH_CT)
+                            )
+                            for token in range(
+                                fan_wshard + fx.Int32(c * DCH_CT),
+                                c_end,
+                                f2_stride * fx.Int32(_GB_NB),
+                            ):
+                                _route_gbatch(
+                                    f2_rx_rs,
+                                    token,
+                                    f2_stride,
+                                    dest,
+                                    fx.Int32(
+                                        (remote_node * GPUS_PER_NODE + local_rank)
+                                        * MAX_TOKENS
+                                    ),
+                                    remote=True,
+                                    resv_last=(
+                                        token + f2_stride * fx.Int32(_GB_NB) >= c_end
+                                        if tile_ready
+                                        and remote_node == RECV_ORDER[-1]
+                                        and c == DCH - 1
+                                        else None
+                                    ),
+                                    resv_n=fan_stride,
+                                    tok_end=c_end,
+                                )
+                            ktrace.range_pop()
+                    else:
+                        # One flush publishes all dispatch chunks together; wait once per CTA.
+                        ktrace.range_push("wait:s1 fan2 rail ready", fx.Int32(remote_node))
+                        if (tx < fx.Int32(layout.num_qp)) & (
+                            fan_wshard < fx.Int32(F2S if F2S else 1 << 20)
+                        ):
+                            _spin(
+                                peer_local_addr("remote_chunk_ready", remote_node)
+                                + fx.Int64(tx) * fx.Int64(8),
+                                generation,
+                            )
+                        _cta_acquire()
+                        ktrace.range_pop()
+                        ktrace.range_push("S1 remote fanout", fx.Int32(remote_node))
+                        for token in range(
+                            fan_wshard, f2_end, f2_stride * fx.Int32(_GB_NB)
+                        ):
+                            _route_gbatch(
+                                buffer_ops.create_buffer_resource_from_addr(
+                                    peer_local_addr("remote_dispatch_rx", remote_node)
+                                ),
+                                token,
+                                f2_stride,
+                                dest,
+                                fx.Int32(
+                                    (remote_node * GPUS_PER_NODE + local_rank) * MAX_TOKENS
+                                ),
+                                remote=True,
+                                resv_last=(
+                                    token + f2_stride * fx.Int32(_GB_NB) >= f2_end
+                                    if tile_ready and remote_node == RECV_ORDER[-1]
+                                    else None
+                                ),
+                                resv_n=fan_stride,
+                            )
+                        ktrace.range_pop()
                     if const_expr(  # noqa: SIM102
                         tile_ready and remote_node == RECV_ORDER[-1]
                     ):

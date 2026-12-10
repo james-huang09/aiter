@@ -34,9 +34,28 @@ reduction; its default path applies to both local and remote source planes.
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 
 import torch
+
+
+def dispatch_ready_chunks(max_tokens: int, num_qp: int) -> int:
+    """DCH: number of rail dispatch chunks with their own ready words.
+
+    Each QP posts its tokens as S chunk-major pieces (chunk c = tokens
+    [c*max_tokens/S, (c+1)*max_tokens/S), split over the QPs), each followed by
+    one ready word and a doorbell, so remote fanout starts on chunk 0 while the
+    rest is still on the wire. ``MEGAMOE_INTERNODE_DCH`` forces S (0/1 = off);
+    unset uses the per-TPR rule below. S is reduced until every chunk holds at
+    least 32 tokens and divides evenly over the QPs.
+    """
+    raw = os.environ.get("MEGAMOE_INTERNODE_DCH", "")
+    s = int(raw) if raw.strip() else 1
+    s = max(1, min(8, s))
+    while s > 1 and (max_tokens % (s * num_qp) or max_tokens // s < 32):
+        s //= 2
+    return s
 
 MAX_FUSED_TOKENS_PER_RANK = 16384
 MAX_FUSED_MODEL_DIM = 8192
@@ -474,7 +493,8 @@ class Stage1ArenaLayout:
             (
                 "remote_chunk_ready",
                 (
-                    (parity_depth, chunks, num_qp)
+                    # DCH: one row of ready words per dispatch chunk (two nodes only).
+                    (parity_depth, max(chunks, dispatch_ready_chunks(max_tokens, num_qp)), num_qp)
                     if source_nodes == 2
                     else (parity_depth, source_nodes - 1, chunks, num_qp)
                 ),
