@@ -2097,30 +2097,58 @@ class Runner:
         self.log(f"[OUT_HASH] {label} {hashlib.md5(''.join(rows).encode()).hexdigest()}")
 
     def replay_safety(self, op, shared, graph, out, eager, tokens, n, checks):
-        """MEGAMOE_TEST_REPLAY_SAFETY=n: graph-replay stress, every replay
-        compared bitwise with its eager output on the GPU (no host sync inside
-        a run).
+        """MEGAMOE_TEST_REPLAY_SAFETY=n: graph-replay stress on the same operator
+        buffers, every checked replay compared bitwise with an eager output on
+        the GPU (no host sync inside a run).
 
-        a        n replays of one graph, each followed by its compare
-        a_burst  n replays with nothing in between; the last one is compared
-        b        graphs of mtpr*3/4, mtpr and mtpr/2 rows on the same operator
-                 buffers, replayed in turn (n in total)
+        Checked replays alternate two input states, (x, ids) and (-0.75 x,
+        expert nodes swapped), and the output is poisoned before each, so a
+        replay that accepts last replay's payload, routing or ready flags, or
+        skips writing, does not match.
+
+        a        n replays of one graph
+        a_burst  n replays with nothing in between (fixed inputs); the output is
+                 poisoned before the last one, which is compared
+        b        graphs of mtpr*3/4, mtpr and mtpr/2 rows, replayed in turn
         c        as a, with a bf16 GEMM on a second stream during every replay
         """
         torch, dist, dev = self.torch, self.dist, self.device
         x, wts, ids = shared.x, shared.route_weights, shared.topk_ids
+        x0, ids0 = x.clone(), ids.clone()
+        n_exp = int(op.experts)
+        states = [
+            (x0, ids0),
+            (x0 * -0.75, torch.where(ids0 >= 0, (ids0 + n_exp // 2) % n_exp, ids0)),
+        ]
 
-        def run(label, pairs, count, hog=None, burst=False):
+        def set_state(k):
+            x.copy_(states[k][0])
+            ids.copy_(states[k][1])
+
+        def eager_of(rows, k):
+            set_state(k)
+            e = op.forward(x[:rows], wts[:rows], ids[:rows]).clone()
+            torch.cuda.synchronize(dev)
+            self.out_hash(f"eager_rows{rows}_s{k}", e)
+            return e
+
+        def run(label, plan, count, hog=None, burst=False):
+            # plan(i) -> (graph, output view, expected, state or None)
             bad = torch.zeros(count, dtype=torch.int64, device=dev)
             torch.cuda.synchronize(dev)
             dist.barrier()
             t0 = time.time()
             for i in range(count):
-                g, o, e = pairs[i % len(pairs)]
+                g, o, e, k = plan(i)
+                checked = not burst or i == count - 1
+                if checked:
+                    if k is not None:
+                        set_state(k)
+                    o.fill_(7.0)
                 if hog is not None:
                     hog()
                 g.replay()
-                if not burst or i == count - 1:
+                if checked:
                     diff = o.view(torch.int16) != e.view(torch.int16)
                     bad[i : i + 1].copy_(diff.sum().view(1))
             torch.cuda.synchronize(dev)
@@ -2141,18 +2169,22 @@ class Runner:
             )
 
         self.log(f"[REPLAY_SAFETY] begin n={n} tokens={tokens} mtpr={op.mtpr}")
-        run("a", [(graph, out[:tokens], eager)], n)
-        run("a_burst", [(graph, out[:tokens], eager)], n, burst=True)
+        exp = [eager_of(tokens, 0), eager_of(tokens, 1)]
+        base_out = out[:tokens]
+        run("a", lambda i: (graph, base_out, exp[i % 2], i % 2), n)
+        set_state(0)
+        run("a_burst", lambda i: (graph, base_out, exp[0], None), n, burst=True)
 
         variants = []
         for rows in (op.mtpr * 3 // 4, op.mtpr, op.mtpr // 2):
+            e = [eager_of(rows, 0), eager_of(rows, 1)]
+            set_state(0)
             call = lambda r=rows: op.forward(x[:r], wts[:r], ids[:r])
-            expected = call().clone()
-            torch.cuda.synchronize(dev)
-            self.out_hash(f"eager_rows{rows}", expected)
             g, o = capture_graph(torch, dist, call, dev)
-            variants.append((g, o, expected))
-        run("b", variants, n)
+            variants.append((g, o, e))
+        # Row count cycles with period 3, input state with period 2.
+        run("b", lambda i: (variants[i % 3][0], variants[i % 3][1],
+                            variants[i % 3][2][i % 2], i % 2), n)
         variants = None
 
         side = torch.cuda.Stream(device=dev)
@@ -2166,9 +2198,11 @@ class Runner:
             with torch.cuda.stream(side):
                 torch.mm(ha, hb, out=hc)
 
-        run("c", [(graph, out[:tokens], eager)], n, hog=hog)
+        run("c", lambda i: (graph, base_out, exp[i % 2], i % 2), n, hog=hog)
         side.synchronize()
         del ha, hb, hc
+        set_state(0)
+        torch.cuda.synchronize(dev)
 
     def check_variable_rows(self, op, shared, res):
         """Compare unequal rank-local lengths to explicitly padded input."""
