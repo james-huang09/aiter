@@ -352,6 +352,9 @@ STAGE2_SDMA_SEND_ROWS_PER_ROUTE = 2
 # token-completion order (tokens whose rows are all in are reduced between
 # GEMM2 units and sent CHUNK at a time), not per token range at the end.
 STAGE2_TOKEN_READY = True
+# Stage1 fanout batch cap (select_fanout_batch_cap): size each fanout batch to
+# the tokens one fanout CTA holds. M4 EP16 eplb t64/t96 -5 us, flat t128.
+FANOUT_BATCH_CAP = True
 
 
 def _validate_stage2(row: dict, where: str) -> None:
@@ -375,6 +378,9 @@ def _validate_stage2(row: dict, where: str) -> None:
     tail = row["gemm2_tail"]
     if tail not in (-1, 0, 1):
         raise ValueError(f"{where}: gemm2_tail must be -1, 0 or 1 (got {tail})")
+    psk = row.get("pad_skip", -1)
+    if psk not in (-1, 0, 1):
+        raise ValueError(f"{where}: pad_skip must be -1 (auto), 0 or 1 (got {psk})")
     comm = row["intra_comm"]
     if comm and comm not in STAGE2_INTRA_COMMS:
         raise ValueError(
@@ -400,6 +406,8 @@ TUNE_TABLE = _TuneTable(
         ("gemm2_bk", 0),
         ("gemm2_tail", 0),
         ("intra_comm", ""),
+        # -1 = select_pad_skip's rule
+        ("pad_skip", -1),
     ),
 )
 
@@ -498,7 +506,7 @@ GEMM2_TAIL_MIN_BM = 96
 
 
 def select_gemm2_tail(
-    tuned: dict | None, *, gemm2_bm: int, gemm2_bn: int, sdma: bool
+    tuned: dict | None, *, gemm2_bm: int, gemm2_bn: int, sdma: bool, pad_skip: bool = False
 ) -> tuple[bool, str]:
     """G2_TAIL for one operator and its source (table > rule > env A/B override).
 
@@ -507,10 +515,17 @@ def select_gemm2_tail(
     done takes neighbour columns' tail halves (stage2 ``g2_tail=``). Needs
     gemm2_bn 128 and the xGMI G2_EARLY path; off next to SDMA / token_ready and
     the G2_HEAD/FAST/STEAL/1LOOP switches. ``MEGAMOE_INTERNODE_G2_TAIL=0/1``
-    overrides the table and rule (A/B only).
+    overrides the table and rule (A/B only). Off with ``pad_skip`` (select_pad_skip):
+    the tail loop resolves units without the PAD_SKIP tile tags; an explicit
+    table/env 1 there raises.
     """
     if int(gemm2_bn) != 128 or sdma:
         return False, "unsupported"
+    if pad_skip:
+        if (int((tuned or {}).get("gemm2_tail", 0)) > 0
+                or os.environ.get("MEGAMOE_INTERNODE_G2_TAIL", "auto") == "1"):
+            raise ValueError("gemm2_tail=1 does not support pad_skip (set pad_skip=0 in the row)")
+        return False, "pad_skip"
 
     def _on(name, off="0"):
         return os.environ.get(f"MEGAMOE_INTERNODE_{name}", "auto") not in ("", "auto", off)
@@ -526,6 +541,45 @@ def select_gemm2_tail(
     if t:
         return t > 0, "table"
     return int(gemm2_bm) >= GEMM2_TAIL_MIN_BM, "default"
+
+
+def select_pad_skip(tuned: dict | None, *, tile_group: int, split_local: bool,
+                    gemm2_bm: int) -> bool:
+    """PAD_SKIP for one operator: Stage1 tags tile_src_of_dst / ready-queue
+    entries with each tile group's real 32-row tile count and Stage2 strips the
+    tag, so both kernels take this one decision (``pad_skip=``).
+
+    Applies on the unsplit path with tile_group > 1 and the pipelined GEMM2
+    (gemm2_bm != 128). The rule turns it on at tile_group 2 and 3 only: at
+    tile_group 4 the extra BM32 bodies spill (compile-only ISA, DSv4.1/K3
+    a4w4/a8w4: VGPR spills 1-6 -> 4-40). The table row's ``pad_skip`` column
+    overrides the rule (0 off, 1 on, e.g. a G4 row that measured better). It stays off next to
+    the kernel switches it does not support (G1_NEXT, G2_HEAD/FAST/STEAL,
+    G2_EARLY=0); an explicit 1 there or on an inapplicable row raises.
+    """
+    want = int((tuned or {}).get("pad_skip", -1))
+    if want == 0:
+        return False
+    applies = int(tile_group) > 1 and not split_local and int(gemm2_bm) != 128
+    rule = int(tile_group) in (2, 3)
+
+    def _on(name):
+        return os.environ.get(f"MEGAMOE_INTERNODE_{name}", "auto") not in ("", "auto", "0")
+
+    conflicts = [n for n in ("G1_NEXT", "G2_HEAD", "G2_FAST", "G2_STEAL") if _on(n)]
+    if os.environ.get("MEGAMOE_INTERNODE_G2_EARLY", "1") == "0":
+        conflicts.append("G2_EARLY=0")
+    if want == 1 and (not applies or conflicts):
+        raise ValueError(
+            f"pad_skip=1 needs tile_group > 1, split_local 0 and gemm2_bm != 128 "
+            f"(got {tile_group}, {int(split_local)}, {gemm2_bm}) without {conflicts}")
+    return applies and not conflicts and (want == 1 or rule)
+
+
+def select_fanout_batch_cap(mtpr: int) -> bool:
+    """Stage1 fanout batch sized to the tokens one fanout CTA can hold
+    (``fanout_batch_cap``; see stage1 GB_CAP)."""
+    return FANOUT_BATCH_CAP
 
 
 def select_gemm2_grid(tuned: dict | None) -> tuple[int, str]:

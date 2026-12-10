@@ -449,7 +449,7 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
     sdma_max_chunks: int = 0, gemm2_bm: int = 32, waves: int = 8,
     token_ready: bool = False, a_dtype: str = "fp4",
     buffer_regions: tuple = (), group_sync_tail: int = 0, gemm2_bk: int = 256,
-    g2_tail: bool = False):
+    g2_tail: bool = False, pad_skip: bool = False):
 # fmt: on
     """Build the persistent GEMM2 + node push body (stage2 kernel1).
 
@@ -735,6 +735,21 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                          "without G2_HEAD/FAST/STEAL/1LOOP")
     G2_TAIL_R = max(1, (int(resident_ctas) // K1_CTAS_PER_CU) // NB_CLAIM)
     G2_TAIL_S = min(3, NB_CLAIM - 1)
+    # PAD_SKIP (unsplit path, tile_group > 1): Stage1's sealer stores the number
+    # of 32-row tiles of a tile group that hold real rows (0..G) in bits 28-29
+    # of the group's first tile_src_of_dst entry. GEMM2 reads it with the A tile
+    # map it loads anyway: a unit without real rows is dropped before its
+    # group-ready wait, a unit with only its first 32-row tile real runs the
+    # BM32 body (W2 is fetched once either way; the BM32 K loop and epilogue
+    # skip the padding MFMAs). Must match Stage1's PAD_SKIP: the operator
+    # passes one pad_skip (select_pad_skip) to both kernels.
+    PAD_SKIP_MAP = bool(pad_skip) and int(tile_group) > 1 and not remote_first
+    if PAD_SKIP_MAP and (G2_NEW or not G2_PIPE or not G2_EARLY):
+        raise ValueError("pad_skip needs the G2_EARLY pipe without G2_HEAD/FAST/STEAL")
+    PAD_SKIP_BM32 = PAD_SKIP_MAP and GS > 1
+    PSK_SHIFT = 28
+    if G2_TAIL and PAD_SKIP_MAP:
+        raise ValueError("g2_tail does not resolve pad_skip tile tags (select_gemm2_tail)")
     # Remote-first ticket -> m-block table: an upper bound on the tickets
     # (rows <= recv_cap * topk, each of the 2 LE segments pads < tile_group tiles).
     TMAP_N = _ceil_div(int(recv_cap) * int(topk), BM) + 2 * LE * max(1, int(tile_group))
@@ -806,6 +821,7 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
         + ("_g1l" if G2_1LOOP else "")
         + (f"_tl{G2_TAIL_R}s{G2_TAIL_S}" if G2_TAIL else "")
         + ("_e1b" if G2_PIPE and EPI_1BAR else "")
+        + ("_psk" if PAD_SKIP_MAP else "")
         + "_xcc"
         + "_de_" + "_".join(str(v) for v in epoch_planes)
         # Symbols cannot contain '-'; encode negative strides with an m prefix.
@@ -1005,7 +1021,10 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                            e_val=e_u, mid_fn=_mid if G2_FAST else None,
                            end_fn=_end if G2_FAST else None)
 
-        def run_unit(unit_bx, m_block_idx, a_row, ticket=None, slot=None, tptr=None, n_split=False):
+        def run_unit(unit_bx, m_block_idx, a_row, ticket=None, slot=None, tptr=None, n_split=False,
+                     bm=GBM):
+            # bm < GBM (PAD_SKIP): unit_bx is in bm-row m-blocks (the unit's first
+            # 32-row tile), only its first bm rows are computed and scattered.
             # trace: the unit range covers meta + K loop + epilogue (popped at _run_unit_body's end)
             # tptr: the column's ticket word for the claim-ahead (G2_TAIL steals);
             # n_split: a G2_TAIL half unit (one n_block over all 8 waves).
@@ -1024,7 +1043,7 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
             def _ready():
                 wait_group(a_row)
                 # Row metadata after the A prologue: its LDS stores wait on its loads.
-                return lambda: _unit_meta(a_row, ticket)
+                return lambda: _unit_meta(a_row, ticket, rows=bm)
 
             def _tail():
                 nxt = fx.Int32(0)
@@ -1041,13 +1060,13 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                     )
 
             _run_unit_body(unit_bx, a_row, ready_fn=_ready, tail_fn=_tail, done_fn=_done,
-                           n_split=n_split)
+                           n_split=n_split, bm=bm)
 
-        def _unit_meta(a_row, ticket):
+        def _unit_meta(a_row, ticket, rows=GBM):
             # Row metadata (source token/slot, weight) sits at the A row's
             # physical arena row: the GBM rows of a unit are GS consecutive
             # 32-row tiles of one tile group, physically adjacent like A.
-            if tx_i32 < fx.Int32(GBM):
+            if tx_i32 < fx.Int32(rows):
                 sorted_pos = a_row + tx_i32
                 # Opaque zero (a_row >= 0): keeps the LDS addresses per unit, not hoisted+spilled.
                 mrow4 = (tx_i32 + (a_row < fx.Int32(0)).select(a_row, fx.Int32(0))) * fx.Int32(4)
@@ -1085,19 +1104,26 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                 fx.ptr_store(weight, lds_typed_ptr(fx.Int32(lds_weight_off) + mrow4, T.f32, align=4))
 
         def _run_unit_body(unit_bx, a_row, ready_fn=None, tail_fn=None, done_fn=None,
-                           e_val=None, mid_fn=None, end_fn=None, n_split=False):
+                           e_val=None, mid_fn=None, end_fn=None, n_split=False, bm=GBM):
             if const_expr(not n_split):
                 unit_bx = unit_bx + wave // fx.Int32(4)  # waves 4-7: the pair's second n_block
+            # bm < GBM (PAD_SKIP): unit_bx counts bm-row m-blocks of the sorted view, so
+            # the expert id index is the m-block itself (eids_stride 1); A_LOOK follows
+            # the auto rule of a bm-row table entry (0 at BM32, as the BM32 base).
+            u_bm = int(bm)
+            u_stride = GS if u_bm == GBM else 1
+            u_alook = G2_ALOOK if u_bm == GBM else (
+                G2_ALOOK if _alook != "auto" else (2 if u_bm >= 64 else 0))
             # fmt: off
             ktrace.range_push("S2 G2 kloop")
             if const_expr(G2_PIPE):
                 accm_vecs, _m_row, n_block_idx, _n_out_rt = gemm2_compute_pipe(lds_base_i32, arg_ascale,
                     arg_bq, arg_bscale, arg_eids, arg_aq, i32_max_m_blocks, unit_bx, lane, wave, i32_inter,
-                    i32_hidden, BM=GBM, BN=BN, BK=BK, INTER_MAX=inter_dim, aStages=aStages,
-                    explicit_a_row=a_row, eids_stride=GS, NW=WAVES, a_dtype=a_dtype, b_stages=G2_BSTAGES,
+                    i32_hidden, BM=u_bm, BN=BN, BK=BK, INTER_MAX=inter_dim, aStages=aStages,
+                    explicit_a_row=a_row, eids_stride=u_stride, NW=WAVES, a_dtype=a_dtype, b_stages=G2_BSTAGES,
                     ready_fn=ready_fn, tail_fn=tail_fn, done_fn=done_fn,
                     as_lds_off=g2_as_off if G2_AS_LDS else None, w2_nt=G2_W2_NT,
-                    async_a=G2_ASYNC, e_val=e_val, a_look=G2_ALOOK, a_fold=G2_AFOLD,
+                    async_a=G2_ASYNC, e_val=e_val, a_look=u_alook, a_fold=G2_AFOLD,
                     b_soff=G2_BSOFF, n_split=n_split)
                 if const_expr(mid_fn is not None):
                     mid_fn()
@@ -1110,7 +1136,7 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
             ktrace.range_push("S2 G2 epi", n_block_idx)
             p2p_scatter_epilog(lds_base_i32, accm_vecs,
                 n_block_idx, wave, lane, NW=WAVES, N_OUT=N_OUT,
-                BM=GBM, BN=BN, npes=npes, topk=topk,
+                BM=u_bm, BN=BN, npes=npes, topk=topk,
                 log2_max_tok=log2_max_tok, mask_max_tok=mask_max_tok, recv_cap=recv_cap,
                 comb_inp_nbytes=comb_inp_nbytes, lds_packed_off=lds_packed_off,
                 lds_weight_off=lds_weight_off, lds_peer_off=lds_peer_off, scatter_vec=scatter_vec,
@@ -1364,8 +1390,34 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
             slot = fx.Int32(1)
             while m_block < pl_cut:
                 m_row0 = m_block * fx.Int32(GBM)
-                a_row = a_map_buf[m_row0 // fx.Int32(BM)] * fx.Int32(BM)
-                if const_expr(G2_EARLY):
+                if const_expr(PAD_SKIP_MAP):
+                    # Group head entry: physical tile | real 32-row tiles << PSK_SHIFT.
+                    a_ent = fx.Int32(rocdl.readfirstlane(
+                        T.i32, fx.Int32(a_map_buf[m_row0 // fx.Int32(BM)]).ir_value()))
+                    a_row = (a_ent & fx.Int32((1 << PSK_SHIFT) - 1)) * fx.Int32(BM)
+                    a_nv = a_ent.shrui(fx.Int32(PSK_SHIFT))
+                else:
+                    a_row = a_map_buf[m_row0 // fx.Int32(BM)] * fx.Int32(BM)
+                if const_expr(PAD_SKIP_MAP):
+                    if a_nv == fx.Int32(0):
+                        # Padding only (a zero-row expert's static group): no
+                        # GEMM, no rows to push, no group wait. Take the next
+                        # ticket as the unit's K loop would have.
+                        if tx_i32 == fx.Int32(0):
+                            fx.ptr_store(
+                                fx.Int32(comm.atomic_add_agent(ticket_ptr, fx.Int32(1))),
+                                lds_typed_ptr(fx.Int32(lds_claim_off) + slot * fx.Int32(4), T.i32, align=4),
+                            )
+                    else:
+                        if const_expr(PAD_SKIP_BM32):
+                            if a_nv == fx.Int32(1):
+                                run_unit((m_block * fx.Int32(GS)) * num_n_blocks + dyn_n0, m_block,
+                                         a_row, slot=slot, bm=BM)
+                            else:
+                                run_unit(m_block * num_n_blocks + dyn_n0, m_block, a_row, slot=slot)
+                        else:
+                            run_unit(m_block * num_n_blocks + dyn_n0, m_block, a_row, slot=slot)
+                elif const_expr(G2_EARLY):
                     run_unit(m_block * num_n_blocks + dyn_n0, m_block, a_row, slot=slot)
                 else:
                     nxt = fx.Int32(0)

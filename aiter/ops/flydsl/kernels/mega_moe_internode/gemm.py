@@ -173,6 +173,7 @@ def _gemm1_body_m16(
     rows_lds=None,
     w1_aux=2,
     b_defer=False,
+    lane_remat=False,
 ):
     # Hooks (stage1 G1_NEXT, all None = the original body):
     # kloop_fn: called at the start of K step kloop_kt (after the previous
@@ -188,6 +189,11 @@ def _gemm1_body_m16(
     #   MFMA cluster of J+1 (the last J's after the B-scale refill), not right
     #   after its own cluster: the refill's VGPRs were just read/written by that
     #   cluster, so the hazard recognizer put s_nop 1..6 before it (BM64).
+    # lane_remat (stage1 PAD_SKIP, BM32 body next to a BM96 body): rebuild
+    #   the epilogue's lane from v_mbcnt as BM96/128 do. Otherwise its
+    #   tx-derived row/scale offsets are hoisted out of the persistent job
+    #   loop, spilled at the kernel's 256 VGPRs, and each scratch reload's
+    #   vmcnt(0) waits for the h1 store before it (2 per BM32 job).
     # rows_lds (G1_NEXT=2): LDS i32 word index of [expert, row 0 .. BM-1] of
     #   this m-block, staged by the caller; replaces the arg_eids/arg_mind
     #   global reads at the head of the prologue (one round trip).
@@ -843,11 +849,14 @@ def _gemm1_body_m16(
 
     gpu.barrier()
 
-    if const_expr(is_f8_a and BM in (96, 128)):
+    if const_expr(is_f8_a and (BM in (96, 128) or lane_remat)):
         # Reconstruct physical wave lanes after the MFMA chain. The explicit
         # hardware count avoids keeping epilogue lane coordinates live across
         # GEMM. Counting an all-ones mask returns lane0..63 independently of
         # the current execution mask; this does not change the output mapping.
+        # Inline asm with side effects, not rocdl.mbcnt_lo/hi: those are pure,
+        # so LLVM CSEs them with the kernel-entry lane and hoists the result
+        # out of the persistent job loop again (the spill this avoids).
         epi_lane = fx.Int32(
             llvm.inline_asm(
                 T.i32,
@@ -911,7 +920,7 @@ def _gemm1_body_m16(
         epi_acc_fn()
     gpu.barrier()
 
-    if const_expr(is_f8_a and BM in (96, 128)):
+    if const_expr(is_f8_a and (BM in (96, 128) or lane_remat)):
         quant_lane = fx.Int32(
             llvm.inline_asm(
                 T.i32,
@@ -921,6 +930,7 @@ def _gemm1_body_m16(
                 has_side_effects=True,
             )
         )
+        # Same side-effecting v_mbcnt as epi_lane above (not hoistable).
         tx_i32 = wave * fx.Int32(64) + quant_lane
     else:
         tx_i32 = fx.Int32(gpu.thread_id("x"))

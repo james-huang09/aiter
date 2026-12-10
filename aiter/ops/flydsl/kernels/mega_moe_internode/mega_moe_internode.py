@@ -61,7 +61,9 @@ from .mega_moe_internode_config import (
     select_gemm2_bm,
     select_gemm2_bn,
     select_gemm2_grid,
+    select_fanout_batch_cap,
     select_gemm2_tail,
+    select_pad_skip,
     select_sdma_chunk_tiles,
     select_stage1_tile,
     select_stage2_sdma,
@@ -398,6 +400,10 @@ class MegaMoEInternode:
             self._s2_tuned, tile_group=int(self._s1_tile["tile_group"]),
             remote_first=remote_first, sdma=self._stage2_sdma)
         self._gemm2_bk, _ = select_gemm2_bk(self._s2_tuned)
+        # One PAD_SKIP decision for both kernels (Stage1 writes the tags Stage2 strips).
+        self._pad_skip = select_pad_skip(
+            self._s2_tuned, tile_group=int(self._s1_tile["tile_group"]), split_local=remote_first,
+            gemm2_bm=self._gemm2_bm)
         # Without a table row: one chunk per rail queue.
         # Capped at 512 (the TPR 4096 value): k2 unrolls one ready store per chunk
         # token, so mtpr > 4096 adds chunks instead of widening them.
@@ -445,6 +451,8 @@ class MegaMoEInternode:
                 situ_beta=self.situ_beta,
                 situ_linear_beta=self.situ_linear_beta,
                 group_ready=True,
+                pad_skip=self._pad_skip,
+                fanout_batch_cap=select_fanout_batch_cap(self.mtpr),
                 buffer_regions=self._buffer_regions,
                 **self._transport_compile,
             )
@@ -914,10 +922,12 @@ class MegaMoEInternode:
             "expert_count_plane": s1.region("expert_count").nbytes // 2,
             "gemm2_bm": self._gemm2_bm,
             "gemm2_bk": self._gemm2_bk,
+            "pad_skip": self._pad_skip,
             # One host decision (tune row + shape), a constexpr of the builder.
+            # Off with pad_skip: the tail loop does not read PAD_SKIP tags.
             "g2_tail": select_gemm2_tail(
                 self._s2_tuned, gemm2_bm=self._gemm2_bm, gemm2_bn=self._gemm2_bn,
-                sdma=self._stage2_sdma)[0],
+                sdma=self._stage2_sdma, pad_skip=self._pad_skip)[0],
             "buffer_regions": self._buffer_regions,
             "group_sync_tail": self._stage1.group_sync_tail,
         }

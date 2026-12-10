@@ -115,6 +115,8 @@ def _compile_stage1(
     situ_beta: float = 1.0,
     situ_linear_beta: float = 1.0,
     group_ready: bool = False,
+    pad_skip: bool = False,
+    fanout_batch_cap: bool = False,
     buffer_regions: tuple = (),
     lsa_peer_base: int = 0,
     gda_peer_stride: int = 1,
@@ -527,6 +529,26 @@ def _compile_stage1(
     assert not NOTICKET or NOTICKET_ENTRY_SLOTS == worker_blocks
     DCH_CT = MAX_TOKENS // DCH  # tokens per chunk
     DCH_QT = DCH_CT // RAIL_QPS  # tokens per (chunk, QP)
+    # PAD_SKIP (unsplit, G > 1): the sealer tags every tile_src_of_dst entry j
+    # of an expert with min(max(real_tiles - j, 0), G) in bits 28-29, so a tile
+    # group's head entry carries its number of real 32-row tiles; GEMM2 reads
+    # it with the tile map (stage2 PAD_SKIP_MAP, same pad_skip) and GEMM1
+    # skips jobs of groups without real rows. The operator decides pad_skip
+    # once for both kernels (select_pad_skip).
+    PAD_SKIP = bool(pad_skip) and G > 1 and not split_local
+    PSK_SHIFT = 28
+    if PAD_SKIP and G1_NEXT:
+        raise ValueError("pad_skip does not support G1_NEXT")
+    # With PAD_SKIP the BM32 body rebuilds its epilogue lane (gemm lane_remat):
+    # its hoisted lane offsets were spilled next to the BM96 body and each
+    # reload's vmcnt(0) waited for an h1 store (2 per BM32 job). _seal_pad_par
+    # pads only tiles a PAD_SKIP reader loads (one real tile: that tile; zero
+    # rows: none), since only groups with >= 2 real tiles run a GBM body.
+    # fanout_batch_cap (host rule): a fanout batch holds at most
+    # ceil(MAX_TOKENS / token stride) tokens of one CTA; size _GB_NB to that
+    # (rounded to WAVES). Every record slot loads a payload row (token 0 when
+    # empty), so G3 at mtpr 64 loaded 96 rows for ~5 tokens.
+    GB_CAP = bool(fanout_batch_cap)
     kernel_name = (
         f"megamoe_stage1_{activation}"
         + (
@@ -562,6 +584,8 @@ def _compile_stage1(
         + (f"_dch{DCH}" if DCH > 1 else "")
         + ("_edb" if EDB else "")
         + ("_ntk" if NOTICKET else "")
+        + ("_psk" if PAD_SKIP else "")
+        + ("_gbc" if GB_CAP else "")
         + ("_c1" if buffer_regions else "")
         + (
             f"_vl{gda_peer_stride}l{gda_peer_lane}b{lsa_peer_base}"
@@ -1319,7 +1343,13 @@ def _compile_stage1(
                             )
                         )
                         if pd_old + pd_add == fx.Int32(GROUP_ROWS):
-                            _rq_push(None, pd_ph // fx.Int32(G))
+                            pd_pg = pd_ph // fx.Int32(G)
+                            if const_expr(PAD_SKIP):
+                                # Padding-only 32-row tiles of this tail group
+                                # (G for a zero-row expert's static group).
+                                pd_real = (pd_r + fx.Int32(BM - 1)) // fx.Int32(BM)
+                                pd_pg = pd_pg | ((fx.Int32(G) - pd_real) << fx.Int32(PSK_SHIFT))
+                            _rq_push(None, pd_pg)
                 ktrace.range_pop()
 
         def _alloc_tiles_for(count):
@@ -1394,6 +1424,14 @@ def _compile_stage1(
         # most one group head. Round to a multiple of WAVES for even P3 record assignment.
         # When TOPK does not divide THREADS, the last THREADS-_GB_LANES threads skip P1.
         _GB_NB = min(THREADS // TOPK, GROUP_ROWS) // WAVES * WAVES
+        if const_expr(GB_CAP):
+            # Smallest token stride of a fanout CTA: fanout_ctas_per_dest, one
+            # less for dest 0 and for rail-posting dests (fan_tstride), or F2S.
+            _gb_stride = max(1, fanout_ctas_per_dest - 2)
+            if F2S:
+                _gb_stride = min(_gb_stride, F2S)
+            _gb_need = -(-MAX_TOKENS // _gb_stride)
+            _GB_NB = min(_GB_NB, -(-_gb_need // WAVES) * WAVES)
         _GB_LANES = _GB_NB * TOPK
         # Dword distance from IDs to weights within a record (after record alignment).
         _GB_WDW_REC = (REC_W - REC_I) // 4
@@ -1883,6 +1921,15 @@ def _compile_stage1(
                     )
                 alloc_tiles = _alloc_tiles_for(count)
                 first_pad_tile = count // fx.Int32(BM)
+                pad_end = alloc_tiles
+                if const_expr(PAD_SKIP):
+                    # PAD_SKIP readers: a group with one real tile
+                    # runs BM32 on it (GEMM1 tag G-1, GEMM2 nv 1) and skips the
+                    # rest; a zero-row expert's static group is skipped whole.
+                    pd_real = (count + fx.Int32(BM - 1)) // fx.Int32(BM)
+                    pd_one = (pd_real - fx.Int32(1)) % fx.Int32(G) == fx.Int32(0)
+                    pad_end = (count == fx.Int32(0)).select(
+                        fx.Int32(0), pd_one.select(pd_real, alloc_tiles))
                 tile_map_res = buffer_ops.create_buffer_resource_from_addr(
                     local_addr("expert_tile_map")
                 )
@@ -1896,7 +1943,7 @@ def _compile_stage1(
                     local_addr("tile_row_weight")
                 )
                 map_row0 = (pe + fx.Int32(EO)) * fx.Int32(max_tiles_per_expert)
-                for pad_tile in range(first_pad_tile, alloc_tiles, fx.Int32(1)):
+                for pad_tile in range(first_pad_tile, pad_end, fx.Int32(1)):
                     map_index = map_row0 + pad_tile
                     physical = buffer_ops.buffer_load(
                         tile_map_res, map_index, vec_width=1, dtype=T.i32
@@ -2047,11 +2094,12 @@ def _compile_stage1(
                 for si in range_constexpr(len(segs)):
                     so = segs[si]
                     map0 = (pe + fx.Int32(so)) * fx.Int32(max_tiles_per_expert)
-                    my_tiles = _alloc_tiles_for(
-                        buffer_ops.buffer_load(
-                            counts_res, pe + fx.Int32(so), vec_width=1, dtype=T.i32
-                        )
+                    my_count = buffer_ops.buffer_load(
+                        counts_res, pe + fx.Int32(so), vec_width=1, dtype=T.i32
                     )
+                    my_tiles = _alloc_tiles_for(my_count)
+                    if const_expr(PAD_SKIP):
+                        my_real = (my_count + fx.Int32(BM - 1)) // fx.Int32(BM)
                     for j in range(pl, my_tiles, fx.Int32(PS)):
                         map_index = map0 + j
                         if const_expr(not lite_sync):
@@ -2067,6 +2115,12 @@ def _compile_stage1(
                         )
                         dst = run_base + j
                         buffer_ops.buffer_store(pe, sorted_e_res, dst)
+                        if const_expr(PAD_SKIP):
+                            # Real 32-row tiles from j on, capped at G (see PAD_SKIP).
+                            rem = my_real - j
+                            rem = (rem < fx.Int32(0)).select(fx.Int32(0), rem)
+                            rem = (rem > fx.Int32(G)).select(fx.Int32(G), rem)
+                            src = src | (rem << fx.Int32(PSK_SHIFT))
                         buffer_ops.buffer_store(src, inv_res, dst)
                     if const_expr(G > 1):
                         # GMM1 uses groups as m_blocks, so provide group-level expert IDs and destinations.
@@ -2658,18 +2712,46 @@ def _compile_stage1(
 
         def _run_gemm1_job(job, hooks=None):
             ktrace.range_push("S1 GEMM1 job", job)
+            if const_expr(PAD_SKIP):
+                # Tag = padding-only 32-row tiles of the job's group: G -> no
+                # real row, skip; G-1 -> only the first tile is real, run the
+                # BM32 body on it (32-row m-block pg*G, per-tile expert ids;
+                # h1 rows and scale chunks are addressed per 32-row tile, so
+                # GEMM2 reads them as the BM-GBM body would have written them).
+                ps_tag = job.shrui(fx.Int32(PSK_SHIFT))
+                ps_job = _job_id(job)
+                if ps_tag == fx.Int32(G - 1):
+                    ps_pg = ps_job // fx.Int32(GNB)
+                    _run_gemm1_body(
+                        ps_pg * fx.Int32(G * GNB) + ps_job - ps_pg * fx.Int32(GNB),
+                        BM, local_addr("tile_expert"), hooks)
+                else:
+                    if ps_tag != fx.Int32(G):
+                        _run_gemm1_body(ps_job, GBM, None, hooks)
+            else:
+                _run_gemm1_body(job, GBM, None, hooks)
+            if const_expr(group_ready):
+                # Every wave's write-through h1 stores retire here; the job's
+                # group count is taken by the next _rq_claim after its barrier,
+                # in the same round trip as the claim atomic.
+                fx.rocdl.s_waitcnt(vmcnt=0)
+            ktrace.range_pop()
+
+        def _run_gemm1_body(job, bm, eids_addr, hooks):
             hooks = hooks or {}
+            if const_expr(eids_addr is None):
+                eids_addr = (
+                    local_addr("tile_expert_group")
+                    if G > 1 and bm == GBM
+                    else local_addr("tile_expert")
+                )
             _gemm1_body(
                 lds_raw,
                 local_addr("grouped_input_q"),
                 local_addr("grouped_input_scale"),
                 w1q,
                 w1scale,
-                (
-                    local_addr("tile_expert_group")
-                    if G > 1
-                    else local_addr("tile_expert")
-                ),
+                eids_addr,
                 local_addr("tile_row_input"),
                 local_addr("h1_output_q"),
                 local_addr("h1_output_scale"),
@@ -2677,7 +2759,7 @@ def _compile_stage1(
                 lane,
                 wave,
                 fx.Int32(layout.input_capacity),
-                BM=GBM,
+                BM=bm,
                 BN=BN,
                 BK=BK,
                 K=HIDDEN,
@@ -2694,26 +2776,27 @@ def _compile_stage1(
                 epi_all=G1_EPI,
                 w1_aux=0 if G1_W1C else 2,
                 b_defer=G1_BDEF,
+                lane_remat=PAD_SKIP and bm != GBM,
                 **hooks,
             )
-            if const_expr(group_ready):
-                # Every wave's write-through h1 stores retire here; the job's
-                # group count is taken by the next _rq_claim after its barrier,
-                # in the same round trip as the claim atomic.
-                fx.rocdl.s_waitcnt(vmcnt=0)
-            ktrace.range_pop()
+
+        def _job_id(job):
+            # PAD_SKIP: strip the padding-tile tag (see _rq_take).
+            if const_expr(PAD_SKIP):
+                return job & fx.Int32((1 << PSK_SHIFT) - 1)
+            return job
 
         def _gr_count_issue(job, inc):
             # One count per GEMM1 job (tx 0, after the CTA barrier that follows
             # every wave's vmcnt(0)); returns the old count (waited at first use).
-            gr_g = job // fx.Int32(GNB)
+            gr_g = _job_id(job) // fx.Int32(GNB)
             return comm.atomic_add_agent_deferred(
                 local_addr("h1_grp_sync") + fx.Int64(gr_g) * fx.Int64(4), inc
             )
 
         def _gr_count_finish(job, gr_old):
             # The group's last job publishes the generation.
-            gr_g = job // fx.Int32(GNB)
+            gr_g = _job_id(job) // fx.Int32(GNB)
             gr_sync = local_addr("h1_grp_sync")
             if gr_old == fx.Int32(GNB - 1):
                 # Relaxed: the other jobs' h1 stores retired write-through
@@ -2883,12 +2966,16 @@ def _compile_stage1(
                         rq_w = (rq_v >> fx.Int64(32)) != fx.Int64(generation)
                     ktrace.range_pop()
                     _acquire_fence()
-                    rq_res = rq_in.select(
-                        fx.Int32(rq_v & fx.Int64(0xFFFFFFFF)) * fx.Int32(GNB)
-                        + rq_j
-                        - rq_q * fx.Int32(GNB),
-                        fx.Int32(-1),
-                    )
+                    rq_low = fx.Int32(rq_v & fx.Int64(0xFFFFFFFF))
+                    if const_expr(PAD_SKIP):
+                        # Job = group*GNB + n; the group's padding-tile tag
+                        # (_rq_pad_tails) rides above bit PSK_SHIFT of the job.
+                        rq_tag = rq_low.shrui(fx.Int32(PSK_SHIFT)) << fx.Int32(PSK_SHIFT)
+                        rq_low = rq_low & fx.Int32((1 << PSK_SHIFT) - 1)
+                    rq_res = rq_low * fx.Int32(GNB) + rq_j - rq_q * fx.Int32(GNB)
+                    if const_expr(PAD_SKIP):
+                        rq_res = rq_res | rq_tag
+                    rq_res = rq_in.select(rq_res, fx.Int32(-1))
                 return rq_res
 
             # G1_NEXT mailbox words after rq_box: [1] the claimed ticket,
