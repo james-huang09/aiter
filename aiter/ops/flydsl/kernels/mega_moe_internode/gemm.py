@@ -172,6 +172,7 @@ def _gemm1_body_m16(
     epi_all=False,
     rows_lds=None,
     w1_aux=2,
+    b_defer=False,
 ):
     # Hooks (stage1 G1_NEXT, all None = the original body):
     # kloop_fn: called at the start of K step kloop_kt (after the previous
@@ -183,6 +184,10 @@ def _gemm1_body_m16(
     # epi_all (G1_EPI): every thread quantizes rows (BM32/BM96: one row per
     #   thread and pass, its e8m0 stored as one byte), the up clamp is one
     #   v_med3 and the sigmoid's two multiplies are one.
+    # b_defer (G1_BDEF, BM32/BM64 path): the B refill of J is issued after the
+    #   MFMA cluster of J+1 (the last J's after the B-scale refill), not right
+    #   after its own cluster: the refill's VGPRs were just read/written by that
+    #   cluster, so the hazard recognizer put s_nop 1..6 before it (BM64).
     # rows_lds (G1_NEXT=2): LDS i32 word index of [expert, row 0 .. BM-1] of
     #   this m-block, staged by the caller; replaces the arg_eids/arg_mind
     #   global reads at the head of the prologue (one round trip).
@@ -822,11 +827,17 @@ def _gemm1_body_m16(
                 if const_expr(BM != 128):
                     rocdl.s_setprio(0)
                 rocdl.sched_barrier(0)
-                if const_expr(refill):
+                if const_expr(refill and not b_defer):
                     issue_b_load_j(b[slot_b], kt + kStages, J)
+                if const_expr(refill and b_defer and J >= 1):
+                    issue_b_load_j(b[slot_b], kt + kStages, J - 1)
                 rocdl.sched_barrier(0)
         if const_expr(refill):
             issue_b_scale_load(b_scale_v[slot_b], kt + kStages)
+        if const_expr(refill and b_defer and BM not in (96, 128)):
+            # Same B vmem count per step: _vmcnt_after_a is unchanged.
+            rocdl.sched_barrier(0)
+            issue_b_load_j(b[slot_b], kt + kStages, NJW - 1)
         if const_expr(has_next):
             _wait_lds_barrier(_vmcnt_after_a(kt + 1))
 
