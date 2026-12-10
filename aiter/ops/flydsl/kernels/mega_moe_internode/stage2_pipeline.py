@@ -4,6 +4,7 @@ import functools
 from types import SimpleNamespace
 
 import flydsl.compiler as flyc
+from flydsl.expr import ktrace
 import flydsl.expr as fx
 from flydsl.expr import const_expr, gpu
 
@@ -46,6 +47,7 @@ def compile_stage2_pipeline(k1_kw: dict, k2_kw: dict, k2_ctas: int):
              arg_tr_sdprog: fx.Int64, lds_ptr=None, grp_sync=None, gen_value=None, plan_ctx=None):
     # fmt: on
         bx = fx.Int32(fx.block_idx.x)
+        ktrace.range_push("S2 kernel")
         k2_call = functools.partial(k2_body, gen_value=gen_value)
         if const_expr(tr):
             k2.tr_init(arena_ptr, local_tokens, bx, fx.Int32(grid))
@@ -59,14 +61,18 @@ def compile_stage2_pipeline(k1_kw: dict, k2_kw: dict, k2_ctas: int):
             # After its GEMM2 tickets: claim and reduce until every position
             # of the remote plane has been claimed.
             more = fx.Int32(1)
+            ktrace.range_push("S2 tr tail")
             while more != fx.Int32(0):
                 more = fx.Int32(k2.tr_step(dev_comm, arena_win, arena_ptr, local_tokens, bx,
                                            lw, True, owner_grid=grid))
+            ktrace.range_pop()
 
         def remote_half_done():
             if bx < fx.Int32(k2_ctas):
+                ktrace.range_push("S2 part1")
                 k2_call(dev_comm, arena_win, arena_ptr, arg_output_bf16, arg_scratch,
                         local_tokens, bx, fx.Int32(k2_ctas), part=1)
+                ktrace.range_pop()
 
         def remote_half_probe(word_ptr):
             # LDS word := 1 when part 1 would not wait (always, past kernel2's CTAs).
@@ -89,8 +95,11 @@ def compile_stage2_pipeline(k1_kw: dict, k2_kw: dict, k2_ctas: int):
                 arena_win=arena_win, arena_ptr=arena_ptr, lds_ptr=lds_ptr,
                 grp_sync=grp_sync, gen_value=gen_value, plan_ctx=plan_ctx)
         if bx < fx.Int32(k2_ctas):
+            ktrace.range_push("S2 part2")
             k2_call(dev_comm, arena_win, arena_ptr, arg_output_bf16, arg_scratch,
                     local_tokens, bx, fx.Int32(k2_ctas), part=2 if remote_first else 0)
+            ktrace.range_pop()
+        ktrace.range_pop()
 
     return SimpleNamespace(body=body, k1=k1, k2=k2, grid=grid, threads=threads,
                            k2_ctas=k2_ctas, lds_bytes=int(k1.lds_bytes),

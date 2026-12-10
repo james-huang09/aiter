@@ -27,6 +27,7 @@ import math
 import os
 
 import flydsl.compiler as flyc
+from flydsl.expr import ktrace
 import flydsl.expr as fx
 import mori.cco.device.flydsl as cco
 from flydsl._mlir.dialects import llvm as _llvm_d
@@ -556,6 +557,7 @@ def _compile_stage1(
     ):
         # Single fused kernel (group_ready, caller's LDS): Stage1 hands generation to Stage2.
         gen_lds = group_ready and lds_raw is not None
+        ktrace.range_push("S1 kernel")
         if const_expr(lds_raw is None):
             lds_raw = fx.SharedAllocator().allocate(SharedStorage).peek().raw.ptr
         # cco_lsa_ptr(w, peer, off) = winBase + peer*(stride4G<<32) + off.
@@ -653,6 +655,7 @@ def _compile_stage1(
 
         is_cco = ticket == fx.Int32(CCO_TICKET)
 
+        ktrace.mark("S1 ticket", ticket)
         # spin_relaxed uses relaxed polling; the caller performs one acquire afterward.
         _pl32 = comm.load_i32_global_system_relaxed
         _spin = (
@@ -747,6 +750,7 @@ def _compile_stage1(
                         arena_ptr, region_indices[1, "dispatch_staging"], fx.Int64(0)
                     )[1]
                 comm.fence_system_release()
+                ktrace.range_push("wait:s1 post credit", fx.Int32(remote_node * RAIL_QPS) + post_qp)
                 if lane == fx.Int32(0):
                     for cchunk in range(
                         fx.Int32(0), fx.Int32(dispatch_chunks), fx.Int32(1)
@@ -757,6 +761,8 @@ def _compile_stage1(
                             * fx.Int64(8),
                             generation - fx.Int64(2),
                         )
+                ktrace.range_pop()
+                ktrace.range_push("S1 data post", fx.Int32(remote_node * RAIL_QPS) + post_qp)
                 rows = fx.Int32((MAX_TOKENS + RAIL_QPS - 1) // RAIL_QPS)
                 r0 = post_qp * rows
                 left = ntokens - r0
@@ -801,6 +807,7 @@ def _compile_stage1(
                         + fx.Int64(post_qp) * fx.Int64(8),
                         request,
                     )
+                ktrace.range_pop()
 
         # Role arrival counters remain host-readable through the CCO window's local_ptr
         # even if the kernel hangs. Write them directly into the arena so the host can
@@ -954,12 +961,14 @@ def _compile_stage1(
                 )
                 _pub_st(local_addr("launch_ready"), generation)
         else:
+            ktrace.range_push("wait:s1 epoch gate")
             if tx == fx.Int32(0):
                 _spin_t0(
                     persistent_addr("epoch_gate"),
                     generation,
                 )
             _cta_acquire()
+            ktrace.range_pop()
         # T0 (CCO): per remote node, wait for its rail segment (one ready word per QP),
         # then parse the received records' expert IDs into node_dest_slot_mask for Stage2.
         if is_cco:
@@ -971,6 +980,7 @@ def _compile_stage1(
                 # credit_async waits here for the peer's generation g-2 consumption credit,
                 # just before overwriting the same remote_dispatch_rx parity plane.
                 # Do not wait at kernel exit, which would require all peer fan2 work to finish.
+                ktrace.range_push("wait:s1 rx credit", fx.Int32(remote_node))
                 if lane == fx.Int32(0):
                     for cchunk in range(
                         fx.Int32(0), fx.Int32(dispatch_chunks), fx.Int32(1)
@@ -981,6 +991,7 @@ def _compile_stage1(
                             * fx.Int64(8),
                             generation - fx.Int64(2),
                         )
+                ktrace.range_pop()
                 # rail_soa reads contiguous [q|scale|ids|weights|pad] records, REC bytes/token,
                 # written by rail_record_quant into dispatch_staging's registered parity-0 plane.
                 # Each QP sends one contiguous token segment: one PUT, one ready word, and one
@@ -992,6 +1003,7 @@ def _compile_stage1(
 
                 # After posting all transfers, wait for the batch with one acquire fence.
                 # rail_soa publishes only chunk 0 ready words.
+                ktrace.range_push("wait:s1 rail ready", fx.Int32(remote_node))
                 if lane == fx.Int32(0):
                     _spin(
                         peer_local_addr("remote_chunk_ready", remote_node)
@@ -999,6 +1011,8 @@ def _compile_stage1(
                         generation,
                     )
                 _cta_acquire()
+                ktrace.range_pop()
+                ktrace.range_push("S1 metadata parse", fx.Int32(remote_node))
                 rx_all = buffer_ops.create_buffer_resource_from_addr(
                     peer_local_addr("remote_dispatch_rx", remote_node)
                 )
@@ -1050,6 +1064,7 @@ def _compile_stage1(
                             + fx.Int64((remote_node - int(remote_node > node) + 1) * 8),
                             generation,
                         )
+                ktrace.range_pop()
         # Split fanout CTAs cover the eight node-local destinations. Each writes
         # both its local source rank and the aligned remote source rank directly
         # into destination expert tiles; there is no rank inbox/sort.
@@ -1121,11 +1136,13 @@ def _compile_stage1(
                     rq_mi = (tx + fx.Int32(EO)) * fx.Int32(max_tiles_per_expert) + (
                         rq_c // fx.Int32(GROUP_ROWS)
                     ) * fx.Int32(G)
+                    ktrace.range_push("wait:s1 tail map ready", rq_mi)
                     _spin_t0(
                         local_addr("expert_tile_map_ready")
                         + fx.Int64(rq_mi) * fx.Int64(8),
                         generation,
                     )
+                    ktrace.range_pop()
                     comm.fence_system_acquire()
                     rq_pg = buffer_ops.buffer_load(
                         buffer_ops.create_buffer_resource_from_addr(
@@ -1147,6 +1164,7 @@ def _compile_stage1(
             Stage2 discards padded h1 values through INVALID_SOURCE and zero weights.
             """
             if ticket == fx.Int32(COMPUTE_FIRST):
+                ktrace.range_push("wait:s1 pad fan done")
                 if tx == fx.Int32(0):
                     pd_rf = fx.Int32(
                         _pl32(local_addr("gmm1_job_head") + fx.Int64(16 * 4))
@@ -1157,6 +1175,8 @@ def _compile_stage1(
                             _pl32(local_addr("gmm1_job_head") + fx.Int64(16 * 4))
                         )
                 _cta_acquire()
+                ktrace.range_pop()
+                ktrace.range_push("S1 tail padding")
                 for pd_e in range(tx, fx.Int32(LOCAL_EXPERTS), fx.Int32(THREADS)):
                     pd_c = buffer_ops.buffer_load(
                         buffer_ops.create_buffer_resource_from_addr(
@@ -1174,11 +1194,13 @@ def _compile_stage1(
                             pd_mi = pd_e * fx.Int32(
                                 max_tiles_per_expert
                             ) + pd_k * fx.Int32(G)
+                            ktrace.range_push("wait:s1 tail map ready", pd_mi)
                             _spin_t0(
                                 local_addr("expert_tile_map_ready")
                                 + fx.Int64(pd_mi) * fx.Int64(8),
                                 generation,
                             )
+                            ktrace.range_pop()
                             comm.fence_system_acquire()
                             pd_ph = buffer_ops.buffer_load(
                                 buffer_ops.create_buffer_resource_from_addr(
@@ -1198,6 +1220,7 @@ def _compile_stage1(
                         )
                         if pd_old + pd_add == fx.Int32(GROUP_ROWS):
                             _rq_push(None, pd_ph // fx.Int32(G))
+                ktrace.range_pop()
 
         def _alloc_tiles_for(count):
             """Return an expert's allocated tile count, rounded up to a multiple of G."""
@@ -1590,11 +1613,13 @@ def _compile_stage1(
                             m = (mo_e + fx.Int32(_EO)) * fx.Int32(
                                 max_tiles_per_expert
                             ) + gidx * fx.Int32(G)
+                            ktrace.range_push("wait:s1 fan map ready", m)
                             _spin(
                                 _peer_addr(dest, "expert_tile_map_ready")
                                 + fx.Int64(m) * 8,
                                 generation,
                             )
+                            ktrace.range_pop()
                             ph = buffer_ops.buffer_load(
                                 buffer_ops.create_buffer_resource_from_addr(
                                     _peer_addr(dest, "expert_tile_map")
@@ -1804,11 +1829,13 @@ def _compile_stage1(
                     map_index = (tx + fx.Int32(EO)) * fx.Int32(
                         max_tiles_per_expert
                     ) + pad_tile
+                    ktrace.range_push("wait:s1 seal map ready", map_index)
                     _spin(
                         local_addr("expert_tile_map_ready")
                         + fx.Int64(map_index) * fx.Int64(8),
                         generation,
                     )
+                    ktrace.range_pop()
                     physical = buffer_ops.buffer_load(
                         tile_map_res, map_index, vec_width=1, dtype=T.i32
                     )
@@ -1899,11 +1926,13 @@ def _compile_stage1(
                     for j in range(pl, my_tiles, fx.Int32(PS)):
                         map_index = map0 + j
                         if const_expr(not lite_sync):
+                            ktrace.range_push("wait:s1 perm map ready", map_index)
                             _spin(
                                 local_addr("expert_tile_map_ready")
                                 + fx.Int64(map_index) * fx.Int64(8),
                                 generation,
                             )
+                            ktrace.range_pop()
                         src = buffer_ops.buffer_load(
                             tile_map, map_index, vec_width=1, dtype=T.i32
                         )
@@ -1934,6 +1963,7 @@ def _compile_stage1(
             """
             # Phase 1: eight local_eos values mean all local rows have arrived and counts are final.
             # Seal local padding/permutation at h1 base 0, then wait for comm_eos to seal remote groups.
+            ktrace.range_push("wait:s1 local eos")
             if tx == fx.Int32(0):
                 _spin_all_t0(
                     [local_addr("comm_eos") + fx.Int64((GPUS_PER_NODE + peer) * 8)
@@ -1941,6 +1971,8 @@ def _compile_stage1(
                     generation,
                 )
             _cta_acquire()
+            ktrace.range_pop()
+            ktrace.range_push("S1 seal seg1")
             fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
             gpu.barrier()
             # Phase 2 builds the full sorted view, local then remote per expert.
@@ -1973,6 +2005,7 @@ def _compile_stage1(
                     local_addr("h1_local_eos"), generation
                 )
 
+            ktrace.range_pop()
         dest = fx.Int32(0)
         # Shard each destination's fanout across CTAs to hide peer round trips.
         is_fanout = ticket < fx.Int32(GPUS_PER_NODE * fanout_ctas_per_dest)
@@ -2000,9 +2033,12 @@ def _compile_stage1(
             # One CTA posts and rings each QP's doorbell, as kernel2 DBCTAS does: ticket q handles QP q.
             if pn_self & (wave == fx.Int32(0)):
                 _rail_post(ticket - fx.Int32(1))
+            ktrace.range_push("wait:s1 launch ready", dest)
             if tx == fx.Int32(0):
                 _spin(_peer_addr(dest, "launch_ready"), generation)
             gpu.barrier()
+            ktrace.range_pop()
+            ktrace.range_push("S1 local fanout", dest)
             for token in range(
                 fan_wshard, fx.Int32(MAX_TOKENS), fan_tstride * fx.Int32(_GB_NB)
             ):
@@ -2014,6 +2050,7 @@ def _compile_stage1(
                     fx.Int32(rank * MAX_TOKENS),
                     emit_masks=True,
                 )
+            ktrace.range_pop()
             if const_expr(group_ready):  # noqa: SIM102
                 if dest == fx.Int32(0):
                     # Only dest0 shards write the local-source mask, but the
@@ -2089,6 +2126,7 @@ def _compile_stage1(
                                 fx.Int32(ri), f2_first
                             )
                         f2_pick = f2_has.select(fx.Int32(-1), f2_first)
+                        ktrace.range_push("wait:s1 fan2 rail ready", fx.Int32(f2_it))
                         while f2_pick < fx.Int32(0):
                             for ri in range_constexpr(NODES - 1):
                                 f2_ok = (
@@ -2109,6 +2147,7 @@ def _compile_stage1(
                                 )
                             if f2_pick < fx.Int32(0):
                                 _mlir_rocdl.s_sleep(1)
+                        ktrace.range_pop()
                         fx.ptr_store(Vec.from_elements([f2_pick], fx.Int32), f2_box)
                     gpu.barrier()
                     f2_pick = fx.Int32(
@@ -2139,6 +2178,7 @@ def _compile_stage1(
                                 ),
                                 f2_src,
                             )
+                    ktrace.range_push("S1 remote fanout", f2_pick)
                     for token in range(
                         fan_wshard, f2_end, f2_stride * fx.Int32(_GB_NB)
                     ):
@@ -2156,6 +2196,7 @@ def _compile_stage1(
                             ),
                             resv_n=fan_stride,
                         )
+                    ktrace.range_pop()
                     if const_expr(tile_ready and f2_it == NODES - 2):  # noqa: SIM102
                         if (fan_wshard >= f2_end) & (tx == fx.Int32(0)):
                             _tr_resv_signal(dest, fan_stride)
@@ -2163,6 +2204,7 @@ def _compile_stage1(
                 for remote_index in range_constexpr(NODES - 1):
                     remote_node = RECV_ORDER[remote_index]
                     # One flush publishes all dispatch chunks together; wait once per CTA.
+                    ktrace.range_push("wait:s1 fan2 rail ready", fx.Int32(remote_node))
                     if (tx < fx.Int32(layout.num_qp)) & (
                         fan_wshard < fx.Int32(F2S if F2S else 1 << 20)
                     ):
@@ -2172,6 +2214,8 @@ def _compile_stage1(
                             generation,
                         )
                     _cta_acquire()
+                    ktrace.range_pop()
+                    ktrace.range_push("S1 remote fanout", fx.Int32(remote_node))
                     for token in range(
                         fan_wshard, f2_end, f2_stride * fx.Int32(_GB_NB)
                     ):
@@ -2193,6 +2237,7 @@ def _compile_stage1(
                             ),
                             resv_n=fan_stride,
                         )
+                    ktrace.range_pop()
                     if const_expr(  # noqa: SIM102
                         tile_ready and remote_node == RECV_ORDER[-1]
                     ):
@@ -2214,7 +2259,9 @@ def _compile_stage1(
                                 + fx.Int64(post_qp) * fx.Int64(8)
                             )
                         )
+                        ktrace.range_push("wait:s1 data cq", fx.Int32(remote_node * RAIL_QPS) + post_qp)
                         _rail.wait(dev_comm, post_qp, post_req)
+                        ktrace.range_pop()
                 gpu.barrier()
             # k1 never touches fanout_shard_done, comm_eos, or remote_chunk_consumed.
             # They describe all destination records completing, whereas k1 completes only
@@ -2275,12 +2322,14 @@ def _compile_stage1(
             # waves of an 8-wave CTA only join the waits and barriers.
             qp = wave % fx.Int32(layout.num_qp)
             qp_poster = wave < fx.Int32(layout.num_qp)
+            ktrace.range_push("S1 credit phase")
             for remote_index in range_constexpr(NODES - 1):
                 remote_node = REMOTE_NODES[remote_index]
                 for chunk in range(fx.Int32(0), fx.Int32(dispatch_chunks), fx.Int32(1)):
                     # Do not credit a chunk until every destination fanout role has
                     # consumed its reciprocal payload.
                     consume_index = chunk * fx.Int32(layout.num_qp) + qp
+                    ktrace.range_push("wait:s1 credit consumed", fx.Int32(remote_node * layout.num_qp) + qp)
                     if lane == fx.Int32(0):
                         consumed_count = fx.Int32(
                             comm.load_i32_global_system(
@@ -2299,10 +2348,12 @@ def _compile_stage1(
                             )
                         comm.fence_system_acquire()
                     _cta_acquire()
+                    ktrace.range_pop()
                     credit_byte = peer_window_off(
                         "remote_chunk_credit", remote_node
                     ) + fx.Int64(consume_index) * fx.Int64(8)
                     if qp_poster:
+                        ktrace.range_push("S1 credit post", fx.Int32(remote_node * layout.num_qp) + qp)
                         _rail.put_value(
                             dev_comm,
                             qp,
@@ -2320,8 +2371,12 @@ def _compile_stage1(
                             qp,
                             fx.Int32(remote_node),
                         )
+                        ktrace.range_pop()
                         if chunk == fx.Int32(dispatch_chunks - 1):
+                            ktrace.range_push("wait:s1 credit cq", fx.Int32(remote_node * layout.num_qp) + qp)
                             _rail.wait(dev_comm, qp, credit_req_w)
+                            ktrace.range_pop()
+            ktrace.range_pop()
 
         # The role targeting this rank observes exactly eight EOS values; each
         # one covers a local source rank and its aligned remote source rank.
@@ -2329,11 +2384,14 @@ def _compile_stage1(
             if const_expr(early_local_gmm):
                 # Fan ticket 8+local_rank runs phase 1 after its fan1 work; see fanout.
                 # Phase 2 permutation/sortcopy reads local padding and must follow phase 1.
+                ktrace.range_push("wait:s1 sealer local eos")
                 if tx == fx.Int32(0):
                     _sleep_t0(
                         local_addr("h1_local_eos"), generation, 127
                     )
                 _cta_acquire()
+                ktrace.range_pop()
+            ktrace.range_push("wait:s1 sealer eos")
             if tx == fx.Int32(0):
                 # Independent lane acquires followed by a CTA barrier do not
                 # merge into one happens-before chain. The publishing thread
@@ -2343,6 +2401,8 @@ def _compile_stage1(
                      for peer in range_constexpr(GPUS_PER_NODE)],
                     generation)
             _cta_acquire()
+            ktrace.range_pop()
+            ktrace.range_push("S1 seal", ticket)
             if const_expr(split_local):
                 # Remote groups; also fill local tails deferred by lazy_pad.
                 _seal_pad(LOCAL_EXPERTS)
@@ -2379,11 +2439,13 @@ def _compile_stage1(
             gpu.barrier()
             if tx == fx.Int32(0):
                 if const_expr(group_ready):
+                    ktrace.range_push("wait:s1 node mask ready")
                     _spin_all_t0(
                         [local_addr("node_mask_ready") + fx.Int64(mask_plane * 8)
                          for mask_plane in range_constexpr(NODES)],
                         generation)
                     comm.fence_system_acquire()
+                    ktrace.range_pop()
                 buffer_ops.buffer_store(
                     tiles * fx.Int32(BM),
                     buffer_ops.create_buffer_resource_from_addr(
@@ -2396,8 +2458,10 @@ def _compile_stage1(
                 comm.store_i64_global_system_relaxed(
                     local_addr("h1_queue_eos"), generation
                 )
+            ktrace.range_pop()
 
         def _run_gemm1_job(job, hooks=None):
+            ktrace.range_push("S1 GEMM1 job", job)
             hooks = hooks or {}
             _gemm1_body(
                 lds_raw,
@@ -2440,6 +2504,7 @@ def _compile_stage1(
                 # group count is taken by the next _rq_claim after its barrier,
                 # in the same round trip as the claim atomic.
                 fx.rocdl.s_waitcnt(vmcnt=0)
+            ktrace.range_pop()
 
         def _gr_count_issue(job, inc):
             # One count per GEMM1 job (tx 0, after the CTA barrier that follows
@@ -2583,6 +2648,7 @@ def _compile_stage1(
                         fx.Int32(1),
                         (rq_e >= fx.Int64(generation)).select(fx.Int32(3), fx.Int32(0)),
                     )
+                    ktrace.range_push("wait:s1 g1 queue", rq_q)
                     while rq_st == fx.Int32(0):
                         _mlir_rocdl.s_sleep(16)
                         rq_v = _rq_entry(rq_ea, rq_valid)
@@ -2597,6 +2663,7 @@ def _compile_stage1(
                                 fx.Int32(3), fx.Int32(0)
                             ),
                         )
+                    ktrace.range_pop()
                     # Only EOS-based termination needs the final allocation
                     # count here. A ready entry is generation tagged; the
                     # payload/metadata acquire remains below before GMM1.
@@ -2612,10 +2679,12 @@ def _compile_stage1(
                     # in-range EOS claim still waits for queue publication.
                     rq_w = (rq_v >> fx.Int64(32)) != fx.Int64(generation)
                     rq_w = rq_w & rq_in
+                    ktrace.range_push("wait:s1 g1 queue entry", rq_q)
                     while rq_w:
                         _mlir_rocdl.s_sleep(16)
                         rq_v = _rq_entry(rq_ea, rq_valid)
                         rq_w = (rq_v >> fx.Int64(32)) != fx.Int64(generation)
+                    ktrace.range_pop()
                     _acquire_fence()
                     rq_res = rq_in.select(
                         fx.Int32(rq_v & fx.Int64(0xFFFFFFFF)) * fx.Int32(GNB)
@@ -2798,6 +2867,7 @@ def _compile_stage1(
                         _run_gemm1_job(rq_job)
                     rq_go = rq_has
                     rq_prev = rq_job
+            ktrace.range_push("wait:s1 final eos")
             if tx == fx.Int32(0):
                 # In the fused path, 248 CTAs wait here after fanout for global sealing.
                 # Back off polling to avoid competing with active fanout and credit CTAs for memory.
@@ -2815,6 +2885,7 @@ def _compile_stage1(
                 gpu.barrier()
             else:
                 _cta_acquire()
+            ktrace.range_pop()
         if const_expr(gen_lds):
             # Compute CTAs passed the EOS spin above.
             eos_seen = is_compute.select(fx.Int64(1), fx.Int64(0))
@@ -2834,6 +2905,7 @@ def _compile_stage1(
                     Vec.from_elements([nc_e, fx.Int32(N_NONCOMPUTE)], fx.Int32),
                     fx.add_offset(fx.recast_iter(fx.Int32, lds_raw), 4),
                 )
+        ktrace.range_pop()
 
     @flyc.kernel(name=kernel_name, known_block_size=[THREADS, 1, 1])
     def kernel(

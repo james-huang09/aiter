@@ -19,6 +19,7 @@ been claimed, so every awaited group is in progress).
 import os
 
 import flydsl.compiler as flyc
+from flydsl.expr import ktrace
 import flydsl.expr as fx
 from flydsl.expr import const_expr, gpu, rocdl
 from flydsl.expr.typing import T
@@ -109,6 +110,7 @@ def compile_single_kernel(stage1_launch, k1_kw: dict, k2_kw: dict, k2_ctas: int)
                               fx.make_layout(2, 1)).load())
         plan_ctx = (fx.Int32(rocdl.readfirstlane(T.i32, fx.Int32(pw[0]).ir_value())),
                     fx.Int32(rocdl.readfirstlane(T.i32, fx.Int32(pw[1]).ir_value())))
+        ktrace.range_push("wait:sk handoff")
         if fx.Int32(gpu.thread_id("x")) == fx.Int32(0):
             # Hand-off (see the module docstring): CTAs that did not pass
             # Stage1's EOS spin wait until its tables are final.
@@ -132,6 +134,7 @@ def compile_single_kernel(stage1_launch, k1_kw: dict, k2_kw: dict, k2_ctas: int)
                 comm2.store_i32_global_system_relaxed(xa, fx.Int32(gen))
             comm.invalidate_l1()
         gpu.barrier()
+        ktrace.range_pop()
         pipeline.body(arg_aq, arg_ascale, arg_bq, arg_bscale, arg_eids, arg_cumsum,
                       arg_stids, arg_sweights, arg_trb, arg_p2p_comb_inp, i32_max_m_blocks,
                       i32_inter, i32_hidden, arg_arrival_count, i64_generation, arg_a_tile_map,

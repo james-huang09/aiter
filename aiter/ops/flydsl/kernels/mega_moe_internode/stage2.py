@@ -37,6 +37,7 @@ import os
 from types import SimpleNamespace
 
 import flydsl.compiler as flyc
+from flydsl.expr import ktrace
 import flydsl.expr as fx
 import mori.cco.device.flydsl as cco
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
@@ -960,6 +961,8 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                            end_fn=_end if G2_FAST else None)
 
         def run_unit(unit_bx, m_block_idx, a_row, ticket=None, slot=None):
+            # trace: the unit range covers meta + K loop + epilogue (popped at _run_unit_body's end)
+            ktrace.range_push("S2 G2 unit", m_block_idx)
             if const_expr(slot is None):
                 _unit_meta(a_row, ticket)
                 _run_unit_body(unit_bx, a_row)
@@ -1035,6 +1038,7 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                            e_val=None, mid_fn=None, end_fn=None):
             unit_bx = unit_bx + wave // fx.Int32(4)  # waves 4-7: the pair's second n_block
             # fmt: off
+            ktrace.range_push("S2 G2 kloop")
             if const_expr(G2_PIPE):
                 accm_vecs, _m_row, n_block_idx, _n_out_rt = gemm2_compute_pipe(lds_base_i32, arg_ascale,
                     arg_bq, arg_bscale, arg_eids, arg_aq, i32_max_m_blocks, unit_bx, lane, wave, i32_inter,
@@ -1051,6 +1055,8 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                     arg_bscale, arg_eids, arg_aq, i32_max_m_blocks, unit_bx, lane, wave, i32_inter, i32_hidden,
                     BM=GBM, BN=BN, BK=BK, INTER_MAX=inter_dim, aStages=aStages, explicit_a_row=a_row,
                     eids_stride=GS, NW=WAVES, a_dtype=a_dtype)
+            ktrace.range_pop()
+            ktrace.range_push("S2 G2 epi", n_block_idx)
             p2p_scatter_epilog(lds_base_i32, accm_vecs,
                 n_block_idx, wave, lane, NW=WAVES, N_OUT=N_OUT,
                 BM=GBM, BN=BN, npes=npes, topk=topk,
@@ -1059,6 +1065,8 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                 lds_weight_off=lds_weight_off, lds_peer_off=lds_peer_off, scatter_vec=scatter_vec,
                 gpus_per_node=gpus_per_node, lds_rowptr_off=lds_rowptr_off if sdma else None,
                 pitch=EPI_P, drain=EPI_DRAIN)
+            ktrace.range_pop()
+            ktrace.range_pop()
             # fmt: on
             if const_expr(end_fn is not None):
                 end_fn()
@@ -1072,6 +1080,7 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
         def wait_group(a_row):
             # The unit's GBM rows lie in one Stage1 tile group (GS | tile_group).
             if const_expr(grp_sync is not None):
+                ktrace.range_push("wait:s2 g1 group", a_row)
                 if tx_i32 == fx.Int32(0):
                     gaddr = gs_ready + fx.Int64(a_row // fx.Int32(32 * int(grp_sync[2]))) * fx.Int64(4)
                     gv = fx.Int32(comm.load_i32_global_system_relaxed(gaddr))
@@ -1079,6 +1088,7 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                         fx.rocdl.s_sleep(SK_POLL)
                         gv = fx.Int32(comm.load_i32_global_system_relaxed(gaddr))
                 fx.barrier()
+                ktrace.range_pop()
 
         def _group_word(a_row):
             return gs_ready + fx.Int64(a_row // fx.Int32(32 * int(grp_sync[2]))) * fx.Int64(4)
@@ -1629,10 +1639,12 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                     is_plan = bx_i32 >= fx.Int32(SD_PLAN_BX)
                     if is_plan:
                         _sdma_plan()
+                ktrace.range_push("wait:s2 sdma plan")
                 if tx_i32 == fx.Int32(0):
                     comm.spin_until_ge_i64_sleep_relaxed(
                         fx.Int64(arg_sd_plan) + fx.Int64(128), i64_generation, 1)
                 fx.barrier()
+                ktrace.range_pop()
                 if tx_i32 < fx.Int32(32):
                     _sd_lds_put(lds_splan_off, tx_i32, comm.load_i32_global_system_relaxed(
                         fx.Int64(arg_sd_plan) + fx.Int64(tx_i32) * fx.Int64(4)))
@@ -1643,8 +1655,10 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                 fx.barrier()
                 if is_plan & (fx.Int32(rocdl.readfirstlane(T.i32, _sd_lds_i32(
                         SP_GS, fx.Int32(SP_LAST)).ir_value())) == fx.Int32(1)):
+                    ktrace.range_push("S2 sdma post")
                     _sdma_post()
                     fx.barrier()  # the poster's LDS run slots vs the first A load
+                    ktrace.range_pop()
 
                 def _sd_count(tk, local_half):
                     # After the unit's barrier: every wave drained its stores.
@@ -1903,12 +1917,14 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                         peer + arrival_delta_rt
                         + fx.Int64(i32_local_rank) * fx.Int64(8),
                         i64_generation)
+        ktrace.range_push("S2 k1 publish")
 
         if const_expr(not EPI_DRAIN):
             fx.rocdl.s_waitcnt(vmcnt=0)  # this wave's scatter stores, once (EPI_DRAIN=0)
         fx.barrier()
         if tx_i32 == fx.Int32(0):
             _count_and_publish(fx.Int32(n_workers))
+        ktrace.range_pop()
 
         # Source completion covers inv and direct-store payload, independent
         # of the receiver's remote-token reductions. SDMA consumers still
@@ -2565,6 +2581,7 @@ def compile_stage2_node_combine(
             if (bx < fx.Int32(NUM_QP)) & (wave == fx.Int32(0)):
                 _tr_owner_step(dev_comm, arena_win, arena_ptr, _par, generation, arrival_ptr,
                                local_tokens, bx, lane, drain=True)
+        ktrace.range_push("wait:s2 arrival", fx.Int32(part))
         if tx == fx.Int32(0):
             for _p in range_constexpr(int(gpus_per_node)):
                 _wait_ready_relaxed(arrival_ptr + fx.Int64((_flag0 + _p) * 8), generation)
@@ -2586,6 +2603,7 @@ def compile_stage2_node_combine(
                             fx.Int64(_sd.signal_slot(fx.Int32(_p), fx.Int32(0))), _want)
         gpu.barrier()
         _invalidate_l1()
+        ktrace.range_pop()
         return_generation = generation
         if const_expr(RECV_STATUS):
             return_generation = generation * fx.Int64(2)
@@ -2623,6 +2641,7 @@ def compile_stage2_node_combine(
             ck_local = is_worker.select(_pp.select(_pair % total_chunks, ck_local), total_chunks)
             sub = _pp.select(wbx // _pairs, sub)
             n_cta = _pp.select((wgrid - _pair + _pairs - fx.Int32(1)) // _pairs, n_cta)
+        ktrace.range_push("S2 phase1", fx.Int32(part))
         for _pii in range_constexpr(len(_PIS)):
           _pi = _PIS[_pii]
           plane = _PLANES[_pi]
@@ -2675,6 +2694,7 @@ def compile_stage2_node_combine(
           for ck in range(ck_start, total_chunks, total_chunks):
               ck_first = ck * fx.Int32(CHUNK)
               ck_tok = _min_rt(fx.Int32(CHUNK), local_tokens - ck_first)
+              ktrace.range_push("S2 p1 reduce", fx.Int32(plane * 64) + ck)
               unit0 = sub * fx.Int32(WAVES) + wave
               ustep = n_cta * fx.Int32(WAVES)
               ulo = fx.Int32(0)
@@ -2838,6 +2858,7 @@ def compile_stage2_node_combine(
               # every partial before posting the chunk's WQE.
               fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
               gpu.barrier()
+              ktrace.range_pop()
               cnt_idx = fx.Int32(S_CHUNK + plane * MAX_CHUNKS) + ck
               if wave == fx.Int32(0):
                   prev = fx.Int32(0)
@@ -2850,6 +2871,7 @@ def compile_stage2_node_combine(
                   prev = fx.Int32(rocdl.readfirstlane(T.i32, prev.ir_value()))
                   if (prev + fx.Int32(1)) == n_cta:
                       # Publish the whole chunk to the NIC with one system fence.
+                      ktrace.range_push("S2 combine post", fx.Int32(plane * 64) + ck)
                       comm.fence_system_release()
                       if lane == fx.Int32(0):
                           if const_expr(CNT_RLX):
@@ -2869,9 +2891,11 @@ def compile_stage2_node_combine(
                           if const_expr(CREDIT_ASYNC):  # noqa: SIM102 (preserve staged DSL guards)
                               # The peer must have consumed generation g-2 from this
                               # parity slot before this put overwrites it.
+                              ktrace.range_push("wait:s2 return credit", fx.Int32(plane * 64) + ck)
                               if lane == fx.Int32(0):
                                   _wait_ready_relaxed(credit_ptr + fx.Int64(peer_index * 8),
                                                       generation - fx.Int64(2))
+                              ktrace.range_pop()
                           _qp = ck % fx.Int32(NUM_QP)
                           _pre = fx.Int32(1) == fx.Int32(0)
                           if const_expr(PREPOST):
@@ -2902,6 +2926,7 @@ def compile_stage2_node_combine(
                                   + fx.Int64(ck_first) * fx.Int64(RECORD_BYTES),
                                   fx.Int64(ck_tok) * fx.Int64(RECORD_BYTES),
                                   aggregate=True)
+                          ktrace.mark("S2 put", fx.Int32(plane * 64) + ck)
                           if const_expr(WRING):  # noqa: SIM102 (preserve staged DSL guards)
                               # This chunk's ready value right behind its data on
                               # the same QP, and the doorbell now rather than when
@@ -2920,19 +2945,24 @@ def compile_stage2_node_combine(
                                       return_generation + fx.Int64(_ovf), aggregate=True)
                                   if const_expr(CRDEF):  # noqa: SIM102 (preserve staged DSL guards)
                                       if (_qp == fx.Int32(0)) & (lane == fx.Int32(0)):
+                                          ktrace.range_push("wait:s2 crdef stamp", fx.Int32(plane * 64) + ck)
                                           _cs = fx.Int32(comm.load_i32_global_system_relaxed(
                                               arg_scratch + fx.Int64(S_SDMA_EPOCH * 4)))
                                           while _cs != fx.Int32(generation):
                                               _cs = fx.Int32(comm.load_i32_global_system_relaxed(
                                                   arg_scratch + fx.Int64(S_SDMA_EPOCH * 4)))
+                                          ktrace.range_pop()
                                   _rail.flush_async(dev_comm, _qp, fx.Int32(plane))
+                                  ktrace.mark("S2 ring", fx.Int32(plane * 64) + ck)
                           fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
+                          ktrace.mark("S2 post", fx.Int32(plane * 64) + ck)
                           if lane == fx.Int32(0):
                               comm.atomic_add_agent(
                                   arg_scratch
                                   + fx.Int64(S_WQE + peer_index * NUM_QP) * fx.Int64(4)
                                   + fx.Int64(_qp) * fx.Int64(4),
                                   fx.Int32(1))
+                      ktrace.range_pop()
           if const_expr(plane != local_plane):  # noqa: SIM102
             # One CTA's wave0 per QP rings it once all its WQEs are posted.
             # QPs are independent; this needs no CTA barrier.
@@ -2946,10 +2976,13 @@ def compile_stage2_node_combine(
               _posted = fx.Int32(comm.load_i32_global_system_relaxed(
                   arg_scratch + fx.Int64(S_WQE + peer_index * NUM_QP) * fx.Int64(4)
                   + fx.Int64(bx) * fx.Int64(4)))
+              ktrace.range_push("wait:s2 wqe posted", fx.Int32(plane * 64) + bx)
               while _posted < _want:
                   _posted = fx.Int32(comm.load_i32_global_system_relaxed(
                       arg_scratch + fx.Int64(S_WQE + peer_index * NUM_QP) * fx.Int64(4)
                       + fx.Int64(bx) * fx.Int64(4)))
+              ktrace.range_pop()
+              ktrace.range_push("S2 combine ring", fx.Int32(plane * 64) + bx)
               comm.fence_system_acquire()
               node_overflow = fx.Int32(0)
               if const_expr(RECV_STATUS):
@@ -2965,11 +2998,14 @@ def compile_stage2_node_combine(
                       return_generation + fx.Int64(node_overflow), aggregate=True)
               _rail_req = fx.Int64(_rail.flush_async(
                   dev_comm, bx, fx.Int32(plane)))
+              ktrace.mark("S2 ring", fx.Int32(plane * 64) + bx)
               if const_expr(part == 1 or NODES != 2):  # noqa: SIM102
                   if lane == fx.Int32(0):
                       comm.store_i64_global_relaxed(
                           arg_scratch + fx.Int64(S_REQ * 4 + peer_index * NUM_QP * 8)
                           + fx.Int64(bx) * fx.Int64(8), _rail_req)
+              ktrace.range_pop()
+        ktrace.range_pop()
         if const_expr(part != 1):
           # Phase 2: reap rail completion. The remote plane already rang the doorbell;
           # reap here after local-plane reduction.
@@ -2981,9 +3017,11 @@ def compile_stage2_node_combine(
                               fx.Int32(0))
                _tb = arrival_ptr
                if _nbq > fx.Int32(0):
+                   ktrace.range_push("wait:s2 combine cq", bx)
                    _rail.wait(dev_comm, bx, fx.Int64(rocdl.readfirstlane(T.i64, fx.Int64(
                        comm.load_i64_global_system_relaxed(
                            _tb + fx.Int64(TRL2["req"]) + fx.Int64(bx) * fx.Int64(8))).ir_value())))
+                   ktrace.range_pop()
           else:
            if (bx < fx.Int32(NUM_QP)) & (wave == fx.Int32(0)):
             for _peer_index in range_constexpr(NODES - 1):
@@ -2992,7 +3030,9 @@ def compile_stage2_node_combine(
                         comm.load_i64_global(
                             arg_scratch + fx.Int64(S_REQ * 4 + _peer_index * NUM_QP * 8)
                             + fx.Int64(bx) * fx.Int64(8))).ir_value()))
+                ktrace.range_push("wait:s2 combine cq", fx.Int32(_peer_index * 64) + bx)
                 _rail.wait(dev_comm, bx, _rail_req)
+                ktrace.range_pop()
                 if lane == fx.Int32(0):
                     if const_expr(CNT_RLX):
                         comm.store_i32_global_system_relaxed(
@@ -3005,18 +3045,22 @@ def compile_stage2_node_combine(
           # Phase 3: all CTAs perform inter-node reduction and unpermute output.
           # Both node partials are already reduced. Add and unpermute them;
           # synchronize once per CTA/chunk and distribute its work across waves.
+          ktrace.range_push("S2 phase3")
           if const_expr(TRC):
               # A batch holds tokens of any local chunk: wait for all of them.
+              ktrace.range_push("wait:s2 p3 local ready")
               for _c in range(tx, total_chunks, fx.Int32(THREADS)):
                   _wait_ready_relaxed(
                       ready_ptr
                       + fx.Int64(fx.Int32(local_plane * MAX_TOKENS) + _c * fx.Int32(CHUNK))
                       * fx.Int64(8), generation)
+              ktrace.range_pop()
               _ridx_rx = (_s2_local(arena_ptr, "rail_idx", RIDX_OFF, RIDX_PLANE, _par)
                           + fx.Int64(MAX_TOKENS * 4))
           for ck in range(is_worker.select(wbx % total_chunks, total_chunks), total_chunks, wgrid):
             ck_first = ck * fx.Int32(CHUNK)
             ck_tok = _min_rt(fx.Int32(CHUNK), local_tokens - ck_first)
+            ktrace.range_push("wait:s2 p3 ready", ck)
             if tx == fx.Int32(0):
                 # Phase 1 publishes readiness for the whole chunk together, so wait only on
                 # its first token instead of performing 32 separate waits.
@@ -3025,12 +3069,16 @@ def compile_stage2_node_combine(
                         ready_ptr
                         + fx.Int64(fx.Int32(local_plane * MAX_TOKENS) + ck_first)
                         * fx.Int64(8), generation)
+                    ktrace.mark("S2 p3 local", ck)
                 for _peer_index in range_constexpr(NODES - 1):
                     _wait_ready_relaxed(
                         group_ready_ptr + fx.Int64(_peer_index * GROUP_PEER_BYTES)
                         + fx.Int64(ck) * fx.Int64(8), return_generation)
+                    ktrace.mark("S2 p3 peer", fx.Int32(_peer_index * 64) + ck)
             gpu.barrier()
             _invalidate_l1()
+            ktrace.range_pop()
+            ktrace.range_push("S2 p3 reduce", ck)
             if const_expr(RECV_STATUS):  # noqa: SIM102
                 # The first work CTA (chunk 0): with QPDED CTA0 is a QP owner
                 # and never reaches this loop.
@@ -3154,8 +3202,10 @@ def compile_stage2_node_combine(
                             comm.atomic_add_agent(
                                 arg_scratch + fx.Int64(S_FINAL) * fx.Int64(4),
                                 fx.Int32(0) - local_tokens)
+            ktrace.range_pop()
           fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
           gpu.barrier()
+          ktrace.range_pop()
           # Finalization: exchange return_consumed credits.
           # remote_partial_rx has two parity slots, reused by generations N and N+2.
           # Without this handshake, nodes can drift by two generations and newer ready
@@ -3164,11 +3214,14 @@ def compile_stage2_node_combine(
           # CRDEF sends this generation's credits at the start of the next one.
           if const_expr(not CRDEF):  # noqa: SIM102 (preserve staged DSL guards)
            if bx == fx.Int32(0):
+            ktrace.range_push("S2 credit")
             done_ptr = arg_scratch + fx.Int64(S_FINAL) * fx.Int64(4)
             if tx == fx.Int32(0):
                 done = fx.Int32(_POLL32(done_ptr))
+                ktrace.range_push("wait:s2 final done")
                 while done < local_tokens:
                     done = fx.Int32(_POLL32(done_ptr))
+                ktrace.range_pop()
                 # Subtract the completed generation's count so the next starts from zero.
                 comm.atomic_add_system_acq_rel(
                     done_ptr, fx.Int32(0) - local_tokens)
@@ -3193,13 +3246,17 @@ def compile_stage2_node_combine(
                                         generation, aggregate=True)
                         _cr_req = _rail.flush_async(dev_comm, fx.Int32(0), fx.Int32(_peer_node))
                         if const_expr(not CREDIT_ASYNC):  # noqa: SIM102 (preserve staged DSL guards)
+                            ktrace.range_push("wait:s2 peer credit", fx.Int32(_peer_index))
                             if lane == fx.Int32(0):
                                 _credit_ptr = credit_ptr + fx.Int64(_peer_index * 8)
                                 _credit = fx.Int64(comm.load_i64_global_system(_credit_ptr))
                                 while _credit < generation:
                                     _credit = fx.Int64(comm.load_i64_global_system(_credit_ptr))
+                            ktrace.range_pop()
                         if const_expr(not CREDIT_NOWAIT):
+                            ktrace.range_push("wait:s2 credit cq", fx.Int32(_peer_index))
                             _rail.wait(dev_comm, fx.Int32(0), _cr_req)
+                            ktrace.range_pop()
             if const_expr(not CRPAR):  # noqa: SIM102 (preserve staged DSL guards)
               # More than 9 nodes: no token_ready, so credits never wait.
               if wave == fx.Int32(0):
@@ -3211,6 +3268,7 @@ def compile_stage2_node_combine(
                                     consumed_win, _consumed_off + fx.Int64(_destination_index * 8),
                                     generation, aggregate=True)
                     _rail.flush_async(dev_comm, fx.Int32(0), fx.Int32(_peer_node))
+            ktrace.range_pop()
 
     @flyc.jit
     def k2_remote_ready(dev_comm: fx.Int64, arena_ptr: fx.Int64, arg_scratch: fx.Int64, word_ptr):
@@ -3437,14 +3495,17 @@ def compile_stage2_node_combine(
                     done = fx.Int32(rocdl.readfirstlane(T.i32, done.ir_value()))
                     want = _min_rt(fx.Int32(CHUNK), local_tokens - qp * fx.Int32(CHUNK))
                     if const_expr(drain):
+                        ktrace.range_push("wait:s2 tr bdone", qp)
                         while done < want:
                             fx.rocdl.s_sleep(1)
                             if lane == fx.Int32(0):
                                 done = fx.Int32(comm.load_i32_global_system_relaxed(
                                     cur + fx.Int64(TRL2["bdone"]) + fx.Int64(qp) * fx.Int64(4)))
                             done = fx.Int32(rocdl.readfirstlane(T.i32, done.ir_value()))
+                        ktrace.range_pop()
                     if done == want:
                         comm.fence_system_acquire()
+                        ktrace.mark("S2 tr post", qp)
                         _tr_post(dev_comm, arena_win, arena_ptr, par, gen, qp, local_tokens)
                         rq = fx.Int64(_rail.flush_async(dev_comm, qp, fx.Int32(remote_node)))
                         if lane == fx.Int32(0):
@@ -3472,6 +3533,7 @@ def compile_stage2_node_combine(
                         want = _min_rt(fx.Int32(CHUNK), local_tokens - b * fx.Int32(CHUNK))
                         if done == want:
                             comm.fence_system_acquire()
+                            ktrace.mark("S2 tr post", b)
                             _tr_post(dev_comm, arena_win, arena_ptr, par, gen, b, local_tokens)
                             rq = fx.Int64(_rail.flush_async(dev_comm, qp, fx.Int32(remote_node)))
                             if lane == fx.Int32(0):
@@ -3495,7 +3557,9 @@ def compile_stage2_node_combine(
         # into its batches' bdone words for the QP owners (_tr_owner_step).
         offset = fx.Int32(rocdl.readfirstlane(T.i32, fx.ptr_load(lw(4 + wave)).ir_value()))
         if offset >= fx.Int32(0):
+            ktrace.range_push("S2 tr reduce", tok)
             _tr_reduce(arena_ptr, par, cur, p0 + offset, lane, tok)
+            ktrace.range_pop()
         fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
         gpu.barrier()
         if tx == fx.Int32(0):  # noqa: SIM102
