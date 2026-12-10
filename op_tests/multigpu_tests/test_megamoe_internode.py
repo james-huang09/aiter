@@ -204,9 +204,11 @@ def parse_args(argv=None):
     p.add_argument(
         "--replica-select",
         choices=REPLICA_POLICIES,
-        default="rr",
-        help="--redundant: physical copy per (token, slot) of the timed routing: rr = "
-        "(token + slot) %% copies, random, primary (home slot), redundant (last copy)",
+        default="random",
+        help="--redundant: physical copy per (token, slot) of the timed routing: random "
+        "(uniform, as vLLM's EPLB map; default), rr = (token + slot) %% copies, primary "
+        "(home slot), redundant (last copy). On the structured eplb fixture rr sends every "
+        "token of a (rank, expert) to the same copy (one active copy per expert)",
     )
     p.add_argument("--topk", type=int)
     p.add_argument("--activation", "--act", choices=("silu", "situv2", "swigluoai"))
