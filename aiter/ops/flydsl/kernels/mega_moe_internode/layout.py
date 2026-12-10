@@ -60,6 +60,24 @@ def dispatch_ready_chunks(max_tokens: int, num_qp: int) -> int:
         s //= 2
     return s
 
+
+# NOTICKET: one launch-count word per CTA, indexed by workgroup id (= stage1.WORKER_BLOCKS).
+NOTICKET_ENTRY_SLOTS = 256
+
+
+def entry_slots() -> int:
+    """Words of the persistent ``entry_count`` region.
+
+    ``MEGAMOE_INTERNODE_NOTICKET`` (stage1): every CTA owns word ``block_id``
+    and counts its own launches there (plain load + store, no shared atomic);
+    otherwise one shared ticket counter.  Both start at zero with the arena.
+    """
+    return NOTICKET_ENTRY_SLOTS if noticket_enabled() else 1
+
+
+def noticket_enabled() -> bool:
+    return os.environ.get("MEGAMOE_INTERNODE_NOTICKET", "0") != "0"
+
 MAX_FUSED_TOKENS_PER_RANK = 16384
 MAX_FUSED_MODEL_DIM = 8192
 MAX_PACKED_SOURCE_CAPACITY = (1 << 24) - 1
@@ -612,7 +630,7 @@ class Stage1ArenaLayout:
             # Eight independent consumer heads occupy separate cache lines.
             ("h1_queue_eos", (parity_depth,), torch.int64, 64),
             # Persistent launch state is intentionally not parity indexed.
-            ("entry_count", (1,), torch.int64, 64),
+            ("entry_count", (entry_slots(),), torch.int64, 64),
             ("epoch_gate", (1,), torch.int64, 64),
             ("error_count", (1,), torch.int32, 64),
             # GEMM2 reads expert-major IDs and maps them to physical activation

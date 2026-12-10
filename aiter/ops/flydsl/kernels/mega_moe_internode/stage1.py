@@ -60,7 +60,13 @@ from .gemm import (
     _bm_constants,
     _gemm1_body,
 )
-from .layout import MAX_FUSED_TOKENS_PER_RANK, Stage1ArenaLayout, dispatch_ready_chunks
+from .layout import (
+    MAX_FUSED_TOKENS_PER_RANK,
+    NOTICKET_ENTRY_SLOTS,
+    Stage1ArenaLayout,
+    dispatch_ready_chunks,
+    noticket_enabled,
+)
 
 BK = 256
 CCO_TICKET = 0
@@ -511,6 +517,14 @@ def _compile_stage1(
     # still posted after it on the same QP and released by the flush.
     # Default on at every TPR (A/B crit_ab1: -2..-10 us).
     EDB = os.environ.get("MEGAMOE_INTERNODE_EDB", "1") != "0"
+    # NOTICKET: roles come from the workgroup id instead of an arrival ticket, and
+    # each CTA counts its own launches in entry_count[block_id] (load + store, no
+    # shared atomic). Every launch runs every block id exactly once, so all slots
+    # hold the same count and the generation matches the ticket path's
+    # (launches + 1). Grid == WORKER_BLOCKS <= CUs (checked on the host) at one CTA
+    # per CU, so all role CTAs become resident; Stage2 already uses block ids.
+    NOTICKET = noticket_enabled()
+    assert not NOTICKET or NOTICKET_ENTRY_SLOTS == worker_blocks
     DCH_CT = MAX_TOKENS // DCH  # tokens per chunk
     DCH_QT = DCH_CT // RAIL_QPS  # tokens per (chunk, QP)
     kernel_name = (
@@ -547,6 +561,7 @@ def _compile_stage1(
         + ("_spar" if SEAL_PAR else "")
         + (f"_dch{DCH}" if DCH > 1 else "")
         + ("_edb" if EDB else "")
+        + ("_ntk" if NOTICKET else "")
         + ("_c1" if buffer_regions else "")
         + (
             f"_vl{gda_peer_stride}l{gda_peer_lane}b{lsa_peer_base}"
@@ -621,9 +636,22 @@ def _compile_stage1(
         ticket_ptr = fx.recast_iter(fx.Int64, lds_raw)
         ticket_view = fx.make_view(ticket_ptr, fx.make_layout(1, 1))
         if tx == fx.Int32(0):
-            ticket_lane = fx.Int64(
-                comm.atomic_add_agent(persistent_addr("entry_count"), fx.Int64(1))
-            )
+            if const_expr(NOTICKET):
+                # Launch n of this block id reads n-1 and leaves n. The previous
+                # launch's store is ordered before this load by the kernel
+                # boundary (same stream); agent-scope monotonic accesses are
+                # coherent across XCDs, so placement does not matter.
+                bid = fx.Int64(fx.Int32(fx.block_idx.x))
+                slot = persistent_addr("entry_count") + bid * fx.Int64(8)
+                launches = fx.Int64(comm.load_i64_global_agent_relaxed(slot))
+                comm.store_i64_global_system_relaxed(slot, launches + fx.Int64(1))
+                # Same encoding as the shared ticket: generation = launches + 1,
+                # ticket = block id.
+                ticket_lane = launches * fx.Int64(worker_blocks) + bid
+            else:
+                ticket_lane = fx.Int64(
+                    comm.atomic_add_agent(persistent_addr("entry_count"), fx.Int64(1))
+                )
             fx.ptr_store(Vec.from_elements([ticket_lane], fx.Int64), ticket_ptr)
         gpu.barrier()
         ticket64 = Vec(ticket_view.load())[0]

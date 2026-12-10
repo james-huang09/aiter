@@ -2051,6 +2051,12 @@ class Runner:
                 shared.topk_ids.copy_(original_ids)
                 replay_vs("restored_routing", eager, 1e-2)
             ok = all(c["ok"] for c in checks)
+            if do_check:
+                self.out_hash("eager", eager)
+            rs_n = int(os.environ.get("MEGAMOE_TEST_REPLAY_SAFETY", "0"))
+            if ok and do_check and rs_n > 0:
+                self.replay_safety(op, shared, graph, out, eager, tokens, rs_n, checks)
+                ok = all(c["ok"] for c in checks)
             if ok:
                 self.log("[FUSED_CHECK] initial checks passed; timing begin")
                 self.time_path(res, graph, f"fused_t{shape.tokens}_{fixture}")
@@ -2078,6 +2084,91 @@ class Runner:
             if not reuse_op:
                 op.close()
         return res
+
+    def out_hash(self, label, tensor):
+        """MEGAMOE_TEST_OUT_HASH=1: md5 over every rank's output bytes, so two
+        processes (e.g. two kernel variants on the same seed) compare bitwise."""
+        if os.environ.get("MEGAMOE_TEST_OUT_HASH", "0") == "0":
+            return
+        import hashlib
+
+        data = tensor.detach().contiguous().view(-1).view(self.torch.uint8).cpu().numpy()
+        rows = self.gather(hashlib.md5(data.tobytes()).hexdigest())
+        self.log(f"[OUT_HASH] {label} {hashlib.md5(''.join(rows).encode()).hexdigest()}")
+
+    def replay_safety(self, op, shared, graph, out, eager, tokens, n, checks):
+        """MEGAMOE_TEST_REPLAY_SAFETY=n: graph-replay stress, every replay
+        compared bitwise with its eager output on the GPU (no host sync inside
+        a run).
+
+        a        n replays of one graph, each followed by its compare
+        a_burst  n replays with nothing in between; the last one is compared
+        b        graphs of mtpr*3/4, mtpr and mtpr/2 rows on the same operator
+                 buffers, replayed in turn (n in total)
+        c        as a, with a bf16 GEMM on a second stream during every replay
+        """
+        torch, dist, dev = self.torch, self.dist, self.device
+        x, wts, ids = shared.x, shared.route_weights, shared.topk_ids
+
+        def run(label, pairs, count, hog=None, burst=False):
+            bad = torch.zeros(count, dtype=torch.int64, device=dev)
+            torch.cuda.synchronize(dev)
+            dist.barrier()
+            t0 = time.time()
+            for i in range(count):
+                g, o, e = pairs[i % len(pairs)]
+                if hog is not None:
+                    hog()
+                g.replay()
+                if not burst or i == count - 1:
+                    diff = o.view(torch.int16) != e.view(torch.int16)
+                    bad[i : i + 1].copy_(diff.sum().view(1))
+            torch.cuda.synchronize(dev)
+            secs = time.time() - t0
+            per = bad.cpu().tolist()
+            bad_replays = sum(1 for v in per if v)
+            first = next((i for i, v in enumerate(per) if v), -1)
+            rows = self.gather((bad_replays, first, max(per)))
+            total_bad = sum(r[0] for r in rows)
+            self.log(
+                f"[REPLAY_SAFETY] {label} replays={count} bad_replays_all_ranks={total_bad} "
+                f"first_bad_per_rank={[r[1] for r in rows]} max_bad_elems={max(r[2] for r in rows)} "
+                f"secs={secs:.1f}"
+            )
+            checks.append(
+                {"label": f"rs_{label}", "rel_l2": float(total_bad), "threshold": 0.5,
+                 "ok": total_bad == 0}
+            )
+
+        self.log(f"[REPLAY_SAFETY] begin n={n} tokens={tokens} mtpr={op.mtpr}")
+        run("a", [(graph, out[:tokens], eager)], n)
+        run("a_burst", [(graph, out[:tokens], eager)], n, burst=True)
+
+        variants = []
+        for rows in (op.mtpr * 3 // 4, op.mtpr, op.mtpr // 2):
+            call = lambda r=rows: op.forward(x[:r], wts[:r], ids[:r])
+            expected = call().clone()
+            torch.cuda.synchronize(dev)
+            self.out_hash(f"eager_rows{rows}", expected)
+            g, o = capture_graph(torch, dist, call, dev)
+            variants.append((g, o, expected))
+        run("b", variants, n)
+        variants = None
+
+        side = torch.cuda.Stream(device=dev)
+        gen = torch.Generator(device=dev).manual_seed(7)
+        ha = torch.randn(8192, 8192, device=dev, dtype=torch.bfloat16, generator=gen)
+        hb = torch.randn(8192, 8192, device=dev, dtype=torch.bfloat16, generator=gen)
+        hc = torch.empty_like(ha)
+
+        def hog():
+            side.wait_stream(torch.cuda.current_stream(dev))
+            with torch.cuda.stream(side):
+                torch.mm(ha, hb, out=hc)
+
+        run("c", [(graph, out[:tokens], eager)], n, hog=hog)
+        side.synchronize()
+        del ha, hb, hc
 
     def check_variable_rows(self, op, shared, res):
         """Compare unequal rank-local lengths to explicitly padded input."""
