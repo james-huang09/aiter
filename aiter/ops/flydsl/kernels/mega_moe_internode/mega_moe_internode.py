@@ -61,6 +61,7 @@ from .mega_moe_internode_config import (
     select_gemm2_bm,
     select_gemm2_bn,
     select_gemm2_grid,
+    select_gemm2_tail,
     select_sdma_chunk_tiles,
     select_stage1_tile,
     select_stage2_sdma,
@@ -913,6 +914,10 @@ class MegaMoEInternode:
             "expert_count_plane": s1.region("expert_count").nbytes // 2,
             "gemm2_bm": self._gemm2_bm,
             "gemm2_bk": self._gemm2_bk,
+            # One host decision (tune row + shape), a constexpr of the builder.
+            "g2_tail": select_gemm2_tail(
+                self._s2_tuned, gemm2_bm=self._gemm2_bm, gemm2_bn=self._gemm2_bn,
+                sdma=self._stage2_sdma)[0],
             "buffer_regions": self._buffer_regions,
             "group_sync_tail": self._stage1.group_sync_tail,
         }

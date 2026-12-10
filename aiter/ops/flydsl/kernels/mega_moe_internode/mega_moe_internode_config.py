@@ -38,6 +38,8 @@ Stage2 parameters:
   (the 8-wave kernel1 runs n_block pairs).
 * ``gemm2_bk``: GEMM2 K tile; 0 or empty selects 256 (one E8M0 word per K tile).
 * ``gemm2_cu``: persistent grid; 0 uses the operator's worker_blocks.
+* ``gemm2_tail``: GEMM2 last-round half units (see select_gemm2_tail):
+  0 = built-in rule (on at gemm2_bm >= 96), 1 = on, -1 = off.
 * ``return_chunk_tokens``: token granularity of rail chunks/readiness signals.
 * ``intra_comm``: xgmi or sdma; SDMA requires the fused remote-first split path.
 
@@ -370,6 +372,9 @@ def _validate_stage2(row: dict, where: str) -> None:
     bk = row["gemm2_bk"]
     if bk and bk not in GEMM2_BKS:
         raise ValueError(f"{where}: gemm2_bk must be one of {GEMM2_BKS} (got {bk})")
+    tail = row["gemm2_tail"]
+    if tail not in (-1, 0, 1):
+        raise ValueError(f"{where}: gemm2_tail must be -1, 0 or 1 (got {tail})")
     comm = row["intra_comm"]
     if comm and comm not in STAGE2_INTRA_COMMS:
         raise ValueError(
@@ -393,6 +398,7 @@ TUNE_TABLE = _TuneTable(
         ("fanout_ctas_per_dest", 0),
         ("gemm2_bm", 0),
         ("gemm2_bk", 0),
+        ("gemm2_tail", 0),
         ("intra_comm", ""),
     ),
 )
@@ -483,6 +489,43 @@ def select_gemm2_bm(
             f"(tile_group {tile_group})"
         )
     return bm, "table"
+
+
+# G2_TAIL built-in rule: on from this GEMM2 M tile up. M4 EP16 A/B (g2tail_1210e,
+# x2): BM96 (t512/t1024) -5.8/-4.3 us, BM32/BM64 (t64-256, TPR96) +5..+10 us
+# (a half unit costs more than half a BM32/64 unit: per-step W2 latency).
+GEMM2_TAIL_MIN_BM = 96
+
+
+def select_gemm2_tail(
+    tuned: dict | None, *, gemm2_bm: int, gemm2_bn: int, sdma: bool
+) -> tuple[bool, str]:
+    """G2_TAIL for one operator and its source (table > rule > env A/B override).
+
+    The last tail units of every GEMM2 column run as half units (one n_block
+    over all 8 waves, bitwise the paired results) and a CTA whose column is
+    done takes neighbour columns' tail halves (stage2 ``g2_tail=``). Needs
+    gemm2_bn 128 and the xGMI G2_EARLY path; off next to SDMA / token_ready and
+    the G2_HEAD/FAST/STEAL/1LOOP switches. ``MEGAMOE_INTERNODE_G2_TAIL=0/1``
+    overrides the table and rule (A/B only).
+    """
+    if int(gemm2_bn) != 128 or sdma:
+        return False, "unsupported"
+
+    def _on(name, off="0"):
+        return os.environ.get(f"MEGAMOE_INTERNODE_{name}", "auto") not in ("", "auto", off)
+
+    if any(_on(n) for n in ("G2_HEAD", "G2_FAST", "G2_STEAL", "G2_1LOOP")) or (
+        os.environ.get("MEGAMOE_INTERNODE_G2_EARLY", "1") == "0"
+    ):
+        return False, "conflict"
+    v = os.environ.get("MEGAMOE_INTERNODE_G2_TAIL", "auto")
+    if v not in ("", "auto"):
+        return v != "0", "env"
+    t = int((tuned or {}).get("gemm2_tail", 0))
+    if t:
+        return t > 0, "table"
+    return int(gemm2_bm) >= GEMM2_TAIL_MIN_BM, "default"
 
 
 def select_gemm2_grid(tuned: dict | None) -> tuple[int, str]:

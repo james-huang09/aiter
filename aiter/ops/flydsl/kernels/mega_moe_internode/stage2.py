@@ -448,7 +448,8 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
     sdma_put_bytes: int = 4 << 20, sdma_arrival_woff: int = 0, sdma_arrival_plane: int = 0,
     sdma_max_chunks: int = 0, gemm2_bm: int = 32, waves: int = 8,
     token_ready: bool = False, a_dtype: str = "fp4",
-    buffer_regions: tuple = (), group_sync_tail: int = 0, gemm2_bk: int = 256):
+    buffer_regions: tuple = (), group_sync_tail: int = 0, gemm2_bk: int = 256,
+    g2_tail: bool = False):
 # fmt: on
     """Build the persistent GEMM2 + node push body (stage2 kernel1).
 
@@ -718,19 +719,22 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
     # of units, publishes, probes and boundary hook as the three loops.
     G2_1LOOP = (remote_first and G2_EARLY and not sdma and not TRK and not G2_NEW
                 and bool(_g2_env("G2_1LOOP", 0)))
-    # G2_TAIL: the last G2_TAIL_R local m-blocks of every column run as half
-    # units (one n_block, 8 waves x 16 columns; gemm2_compute_pipe n_split,
-    # bitwise the paired results), so the last round is cut in half-unit
-    # quanta; a CTA whose column is done then takes the half units of up to
-    # G2_TAIL_S neighbour columns (+1, -1, +2, ...: mostly the same XCD, so
-    # their W2 slice is in its L2) once those columns are in their tail.
-    # Trace model (seal_kt1): own-column halves alone ~1.5 us at t64-512
-    # (24 units on 9 CTAs: 2.67 rounds -> 5.33 half rounds, same last
-    # quantum), with neighbour halves 7-17 us. R default = CTAs per column.
-    G2_TAIL = (G2_EARLY and not sdma and not TRK and not G2_NEW
-               and not G2_1LOOP and BN == 128 and bool(_g2_env("G2_TAIL", 0)))
-    G2_TAIL_R = max(1, _g2_env("G2_TAIL_R", max(1, (int(resident_ctas) // K1_CTAS_PER_CU) // NB_CLAIM)))
-    G2_TAIL_S = max(0, min(_g2_env("G2_TAIL_S", 3), NB_CLAIM - 1))
+    # G2_TAIL (g2_tail, host decision select_gemm2_tail): the last G2_TAIL_R
+    # m-blocks of every column run as half units (one n_block, 8 waves x 16
+    # columns; gemm2_compute_pipe n_split, bitwise the paired results), so the
+    # last round is cut in half-unit quanta; a CTA whose column is done then
+    # takes the half units of up to G2_TAIL_S neighbour columns (+1, -1, +2,
+    # ...: mostly the same XCD, so their W2 slice is in its L2) once those
+    # columns are in their tail. Trace model (seal_kt1): own-column halves alone
+    # ~1.5 us at t64-512 (24 units on 9 CTAs: 2.67 rounds -> 5.33 half rounds,
+    # same last quantum), with neighbour halves 7-17 us. R = CTAs per column.
+    G2_TAIL = bool(g2_tail)
+    if G2_TAIL and not (G2_EARLY and not sdma and not TRK and not G2_NEW
+                        and not G2_1LOOP and BN == 128):
+        raise ValueError("g2_tail needs gemm2_bn 128 and the xGMI G2_EARLY path "
+                         "without G2_HEAD/FAST/STEAL/1LOOP")
+    G2_TAIL_R = max(1, (int(resident_ctas) // K1_CTAS_PER_CU) // NB_CLAIM)
+    G2_TAIL_S = min(3, NB_CLAIM - 1)
     # Remote-first ticket -> m-block table: an upper bound on the tickets
     # (rows <= recv_cap * topk, each of the 2 LE segments pads < tile_group tiles).
     TMAP_N = _ceil_div(int(recv_cap) * int(topk), BM) + 2 * LE * max(1, int(tile_group))
