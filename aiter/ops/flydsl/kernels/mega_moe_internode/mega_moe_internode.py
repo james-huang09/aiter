@@ -63,6 +63,7 @@ from .mega_moe_internode_config import (
     select_gemm2_grid,
     select_fanout_batch_cap,
     select_gemm2_tail,
+    select_p1dyn,
     select_pad_skip,
     select_sdma_chunk_tiles,
     select_stage1_tile,
@@ -404,6 +405,8 @@ class MegaMoEInternode:
         self._pad_skip = select_pad_skip(
             self._s2_tuned, tile_group=int(self._s1_tile["tile_group"]), split_local=remote_first,
             gemm2_bm=self._gemm2_bm)
+        self._p1dyn, _ = select_p1dyn(self._s2_tuned, split_local=remote_first,
+                                      sdma=self._stage2_sdma)
         # Without a table row: one chunk per rail queue.
         # Capped at 512 (the TPR 4096 value): k2 unrolls one ready store per chunk
         # token, so mtpr > 4096 adds chunks instead of widening them.
@@ -975,6 +978,7 @@ class MegaMoEInternode:
             "s2_window_off": layout.stage2_offset, "epoch_off": self._epoch_off,
             "parity_planes": tuple(s2_plane(n) for n in _K2_PARITY_PLANES),
             **({"sdma": True} if self._stage2_sdma else {}),
+            "p1dyn": self._p1dyn,
             "buffer_regions": self._buffer_regions,
             "gda_context_base": self._stage2_context_base,
             **self._transport_compile,

@@ -582,6 +582,29 @@ def select_fanout_batch_cap(mtpr: int) -> bool:
     return FANOUT_BATCH_CAP
 
 
+# Default slice size (CTA steps per claim) of the dynamic part-1 reduce.
+P1DYN_DEFAULT = 2
+
+
+def select_p1dyn(tuned: dict | None, *, split_local: bool, sdma: bool = False) -> tuple[int, str]:
+    """Dynamic part-1 reduce claim (Stage2 ``p1dyn=``): slice size K in CTA steps,
+    0 = static per-CTA shares. Part 1 (remote-plane reduce + rail post between the
+    remote and local GEMM2 halves) exists only on the split_local path, so it is
+    off elsewhere. Not with the SDMA stage2 (intra_comm=sdma: part 1 reads the
+    copy-engine rows through inv; never measured with P1DYN). Source: table
+    field ``p1dyn`` > built-in default.
+    ``MEGAMOE_INTERNODE_P1DYN=K`` overrides it (A/B only).
+    """
+    if not split_local or sdma:
+        return 0, "n/a"
+    v = os.environ.get("MEGAMOE_INTERNODE_P1DYN", "")
+    if v not in ("", "auto"):
+        return max(0, int(v)), "env"
+    if tuned and str(tuned.get("p1dyn", "")).strip() not in ("", "None"):
+        return max(0, int(tuned["p1dyn"])), "table"
+    return P1DYN_DEFAULT, "default"
+
+
 def select_gemm2_grid(tuned: dict | None) -> tuple[int, str]:
     """GEMM2 (kernel1) persistent grid and its source: table > 0.
 

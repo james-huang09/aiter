@@ -67,11 +67,12 @@ def compile_stage2_pipeline(k1_kw: dict, k2_kw: dict, k2_ctas: int):
                                            lw, True, owner_grid=grid))
             ktrace.range_pop()
 
-        def remote_half_done():
+        def remote_half_done(word_ptr):
+            # word_ptr: kernel1's probe LDS word, free from here on (P1DYN claims).
             if bx < fx.Int32(k2_ctas):
                 ktrace.range_push("S2 part1")
                 k2_call(dev_comm, arena_win, arena_ptr, arg_output_bf16, arg_scratch,
-                        local_tokens, bx, fx.Int32(k2_ctas), part=1)
+                        local_tokens, bx, fx.Int32(k2_ctas), part=1, p1_lds=word_ptr)
                 ktrace.range_pop()
 
         def remote_half_probe(word_ptr):

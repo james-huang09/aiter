@@ -1926,7 +1926,7 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                         r = fx.Int32(rocdl.readfirstlane(T.i32, fx.ptr_load(lds_typed_ptr(
                             fx.Int32(lds_claim_off + 8), T.i32, align=4)).ir_value()))
                         rdy = (t < total_m_blocks).select(r, fx.Int32(1))
-                    boundary_hook()
+                    boundary_hook(lds_typed_ptr(fx.Int32(lds_claim_off + 8), T.i32, align=4))
                 _g2_drain(t, slot, m_c, ar_c, e_c, g_c, col,
                           G2_STEAL if boundary_hook is not None else 0)
             if const_expr(G2_1LOOP):
@@ -1963,7 +1963,7 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                         ph = fx.Int32(1 if has_hook else 2)
                     if const_expr(has_hook):
                         if (ph == fx.Int32(1)) & ((t >= total_m_blocks) | (r != fx.Int32(0))):
-                            boundary_hook()
+                            boundary_hook(lds_typed_ptr(fx.Int32(lds_claim_off + 8), T.i32, align=4))
                             ph = fx.Int32(2)
                     if t < total_m_blocks:
                         g1l_mb = tmap(t)
@@ -2090,7 +2090,7 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                         r = fx.Int32(rocdl.readfirstlane(T.i32, fx.ptr_load(lds_typed_ptr(
                             fx.Int32(lds_claim_off + 8), T.i32, align=4)).ir_value()))
                         rdy = (t < tl_cut).select(r, fx.Int32(1))
-                    boundary_hook()
+                    boundary_hook(lds_typed_ptr(fx.Int32(lds_claim_off + 8), T.i32, align=4))
                 while t < tl_cut:
                     m_block = tmap(t)
                     m_row0 = m_block * fx.Int32(BM)
@@ -2403,6 +2403,7 @@ def compile_stage2_node_combine(
     recv_overflow_off: int = 0,
     recv_overflow_plane: int = 0,
     forward_status_off: int = 0,
+    p1dyn: int = 0,
 ):
     """Build kernel2's body for a 512-thread (8-wave) CTA.
 
@@ -2592,6 +2593,29 @@ def compile_stage2_node_combine(
     # loops until all are current, instead of one spin per word (a second dependent
     # system-load round trip when the first word was late). Acquire unchanged.
     CK_PAR = os.environ.get("MEGAMOE_INTERNODE_CK_PAR", "0") != "0"
+    # P1DYN=K (p1dyn=, fused part 1 only, NODES == 2): the remote-plane
+    # reduce of part 1 is cut into slices of K CTA steps (K * WAVES * RED_U units of
+    # one chunk) that CTAs claim from an agent counter as they reach the boundary,
+    # instead of a fixed 1/n_cta share of every chunk per CTA. CTAs reach part 1 up to
+    # one GEMM2 unit apart (t1024 ktrace: 49 us); with static shares every chunk waited
+    # for its latest CTA. Each unit is still reduced by one wave in the same slot order,
+    # so the output is bit-identical. Each slice counts one into the chunk counter; the
+    # chunk's QP owner CTA polls it and posts (same fence / PREPOST / WRING chain).
+    # The counter (scratch word S_P1C) is reset by the CTA whose claim returns the
+    # last value of the call: every worker CTA claims until it gets an index past the
+    # slices, exactly once past them, so that claim is the call's final access; the
+    # next call's claims follow the kernel boundary (same argument as CNT_RLX).
+    # Chosen on the host (select_p1dyn: tune row + split_local), passed as p1dyn=.
+    P1DYN = int(p1dyn)
+    if P1DYN < 0:
+        raise ValueError("p1dyn must be >= 0")
+    if token_ready or sdma or NODES != 2:
+        P1DYN = 0  # see select_p1dyn
+    P1_SLU = P1DYN * WAVES * RED_U                 # units per slice
+    P1_SPC = _ceil_div(CHUNK * HPARTS, P1_SLU) if P1DYN else 0   # slices per full chunk
+    S_P1C = scratch["final"] + 1
+    if P1DYN and S_P1C >= scratch["chunk"]:
+        raise ValueError("P1DYN claim word does not fit the scratch padding")
     _POLL64 = comm.load_i64_global_system_relaxed
     _POLL32 = comm.load_i32_global_system_relaxed
     kernel_name = (
@@ -2611,6 +2635,7 @@ def compile_stage2_node_combine(
         + ("_ppo" if PREPOST else "")
         + ("_crx" if CNT_RLX else "")
         + ("_ckp" if CK_PAR else "")
+        + (f"_p1d{P1DYN}" if P1DYN else "")
         + f"_de{epoch_off}_" + "_".join(str(v) for v in parity_planes)
 
         # Layout offsets are part of the compiled-handle cache identity.
@@ -2687,9 +2712,15 @@ def compile_stage2_node_combine(
         grid: fx.Int32,
         part=0,
         gen_value=None,
+        p1_lds=None,
     ):
         if const_expr(sdma and part not in (1, 2)):
             raise ValueError("sdma kernel2 runs only as the fused parts 1 and 2")
+        # P1DYN applies to part 1 only; its claim broadcast uses the LDS word the
+        # boundary hook hands over (kernel1's probe word, dead once part 1 starts).
+        P1D = bool(P1DYN) and part == 1
+        if const_expr(P1D and p1_lds is None):
+            raise ValueError("P1DYN needs the boundary hook's LDS word")
         tx = fx.Int32(gpu.thread_id("x"))
         wave = tx // fx.Int32(64)
         lane = tx % fx.Int32(64)
@@ -2936,14 +2967,125 @@ def compile_stage2_node_combine(
           if const_expr(len(_PIS) > 1):
               ck_start = ((my_pi < fx.Int32(0)) | (my_pi == fx.Int32(_pii))).select(
                   ck_local, total_chunks)
-          for ck in range(ck_start, total_chunks, total_chunks):
+
+          def _p1_post(ck, cnt_idx):
+              # The chunk's rail post (wave 0 of the CTA that saw its count complete; with
+              # P1DYN the chunk's QP owner). ck_first / ck_tok as in _p1_chunk.
+              ck_first = ck * fx.Int32(CHUNK)
+              ck_tok = _min_rt(fx.Int32(CHUNK), local_tokens - ck_first)
+              # Publish the whole chunk to the NIC with one system fence.
+              ktrace.range_push("S2 combine post", fx.Int32(plane * 64) + ck)
+              comm.fence_system_release()
+              if lane == fx.Int32(0):
+                  if const_expr(CNT_RLX):
+                      comm.store_i32_global_system_relaxed(
+                          arg_scratch + fx.Int64(cnt_idx) * fx.Int64(4), fx.Int32(0))
+                  else:
+                      comm.store_i32_system(
+                          arg_scratch, cnt_idx, fx.Int32(0))
+                  # Phase 3 reads only the chunk's first token.
+                  # Use a relaxed store: the preceding fence already wrote back data;
+                  # a release store would issue buffer_wbl2 again.
+                  comm.store_i64_global_system_relaxed(
+                      ready_ptr
+                      + fx.Int64(fx.Int32(plane * MAX_TOKENS) + ck_first)
+                      * fx.Int64(8), generation)
+              if const_expr(plane != local_plane):
+                  if const_expr(CREDIT_ASYNC):  # noqa: SIM102 (preserve staged DSL guards)
+                      # The peer must have consumed generation g-2 from this
+                      # parity slot before this put overwrites it.
+                      ktrace.range_push("wait:s2 return credit", fx.Int32(plane * 64) + ck)
+                      if lane == fx.Int32(0):
+                          _wait_ready_relaxed(credit_ptr + fx.Int64(peer_index * 8),
+                                              generation - fx.Int64(2))
+                      ktrace.range_pop()
+                  _qp = ck % fx.Int32(NUM_QP)
+                  _pre = fx.Int32(1) == fx.Int32(0)
+                  if const_expr(PREPOST):
+                      _pre = _wring
+                  _prei = _pre.select(fx.Int32(1), fx.Int32(0))
+                  if _prei != fx.Int32(0):
+                      # PREPOST: the owner posted this chunk's PUT and ready value
+                      # (after CRDEF's credits on QP 0); wait for that, then ring.
+                      if lane == fx.Int32(0):
+                          _pw = (arg_scratch
+                                 + fx.Int64(S_WQE + peer_index * NUM_QP) * fx.Int64(4)
+                                 + fx.Int64(_qp) * fx.Int64(4))
+                          _pv = fx.Int32(comm.load_i32_global_system_relaxed(_pw))
+                          while _pv < fx.Int32(1):
+                              _pv = fx.Int32(comm.load_i32_global_system_relaxed(_pw))
+                      comm.fence_system_acquire()  # the owner's QP state, as the owner's reap does
+                      _rail.flush_async(dev_comm, _qp, fx.Int32(plane))
+                  if _prei == fx.Int32(0):
+                      _rail.put(dev_comm, _qp, fx.Int32(plane),
+                          rx_win,
+                          _rx_off
+                          + fx.Int64(destination_peer_index * RX_PEER_BYTES)
+                          + fx.Int64(ck_first) * fx.Int64(RECORD_BYTES),
+                          accumulator_win,
+                          _accumulator_off
+                          + fx.Int64(plane * MAX_TOKENS)
+                          * fx.Int64(RECORD_BYTES)
+                          + fx.Int64(ck_first) * fx.Int64(RECORD_BYTES),
+                          fx.Int64(ck_tok) * fx.Int64(RECORD_BYTES),
+                          aggregate=True)
+                  ktrace.mark("S2 put", fx.Int32(plane * 64) + ck)
+                  if const_expr(WRING):  # noqa: SIM102 (preserve staged DSL guards)
+                      # This chunk's ready value right behind its data on
+                      # the same QP, and the doorbell now rather than when
+                      # the QP owner gets to it. Only with one chunk per QP
+                      # and plane: no other post on the QP is in flight
+                      # (CALLER_ORDERED contract), except CRDEF's credits
+                      # on ctx 0, which CTA0 stamps as posted.
+                      if _wring & (_prei == fx.Int32(0)):
+                          _ovf = fx.Int32(0)
+                          if const_expr(RECV_STATUS):
+                              _ovf = _node_recv_overflow()
+                          _rail.put_value(
+                              dev_comm, _qp, fx.Int32(plane), group_ready_win,
+                              _group_ready_off + fx.Int64(destination_peer_index * GROUP_PEER_BYTES)
+                              + fx.Int64(ck) * fx.Int64(8),
+                              return_generation + fx.Int64(_ovf), aggregate=True)
+                          if const_expr(CRDEF):  # noqa: SIM102 (preserve staged DSL guards)
+                              if (_qp == fx.Int32(0)) & (lane == fx.Int32(0)):
+                                  ktrace.range_push("wait:s2 crdef stamp", fx.Int32(plane * 64) + ck)
+                                  _cs = fx.Int32(comm.load_i32_global_system_relaxed(
+                                      arg_scratch + fx.Int64(S_SDMA_EPOCH * 4)))
+                                  while _cs != fx.Int32(generation):
+                                      _cs = fx.Int32(comm.load_i32_global_system_relaxed(
+                                          arg_scratch + fx.Int64(S_SDMA_EPOCH * 4)))
+                                  ktrace.range_pop()
+                          _rail.flush_async(dev_comm, _qp, fx.Int32(plane))
+                          ktrace.mark("S2 ring", fx.Int32(plane * 64) + ck)
+                  fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
+                  ktrace.mark("S2 post", fx.Int32(plane * 64) + ck)
+                  if lane == fx.Int32(0):
+                      comm.atomic_add_agent(
+                          arg_scratch
+                          + fx.Int64(S_WQE + peer_index * NUM_QP) * fx.Int64(4)
+                          + fx.Int64(_qp) * fx.Int64(4),
+                          fx.Int32(1))
+              ktrace.range_pop()
+
+          def _p1_chunk(ck, n_cta, dyn_s=None):
+              # One chunk share: static (this CTA's 1/n_cta interleaved share; n_cta
+              # completion counts) or, with P1DYN, slice dyn_s of chunk ck (n_cta =
+              # the chunk's slice count). Returns the next claimed slice (P1DYN).
               ck_first = ck * fx.Int32(CHUNK)
               ck_tok = _min_rt(fx.Int32(CHUNK), local_tokens - ck_first)
               ktrace.range_push("S2 p1 reduce", fx.Int32(plane * 64) + ck)
-              unit0 = sub * fx.Int32(WAVES) + wave
-              ustep = n_cta * fx.Int32(WAVES)
+              if const_expr(dyn_s is None):
+                  unit0 = sub * fx.Int32(WAVES) + wave
+                  ustep = n_cta * fx.Int32(WAVES)
+              else:
+                  # Slice dyn_s = one contiguous P1_SLU-unit range; wave w takes
+                  # units w, w + WAVES, ... (RED_U per step, P1DYN steps).
+                  unit0 = dyn_s * fx.Int32(P1_SLU) + wave
+                  ustep = fx.Int32(WAVES)
               ulo = fx.Int32(0)
               uhi = ck_tok * fx.Int32(HPARTS)
+              if const_expr(dyn_s is not None):
+                  uhi = _min_rt(uhi, (dyn_s + fx.Int32(1)) * fx.Int32(P1_SLU))
               # RED_U units per wave per step, interleaved: their slot masks,
               # then their inv words, then their rows go out together, so the
               # three dependent loads of a unit are paid once per RED_U units.
@@ -3101,113 +3243,102 @@ def compile_stage2_node_combine(
               # Token-segment mode gives this CTA a contiguous byte range for its PUT.
               # Drain this CTA's stores before its acq_rel arrival. The last arrival observes
               # every partial before posting the chunk's WQE.
+              _p1_next = None
+              if const_expr(dyn_s is not None):
+                  # Claim the next slice now: the drain below covers its round trip.
+                  _p1n = fx.Int32(0)
+                  if tx == fx.Int32(0):
+                      _p1n = comm.atomic_add_agent_deferred(_p1_ctr, fx.Int32(1))
               fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
               gpu.barrier()
               ktrace.range_pop()
+              if const_expr(dyn_s is not None):
+                  # Every wave read the previous claim before the barrier above.
+                  if tx == fx.Int32(0):
+                      _p1_publish(_p1n)
+                  gpu.barrier()
+                  _p1_next = fx.Int32(rocdl.readfirstlane(T.i32, fx.ptr_load(p1_lds).ir_value()))
+                  # Wave 0 counts / posts below while waves 1.. start the next slice;
+                  # the next slice's barrier joins them before the LDS word is reused.
               cnt_idx = fx.Int32(S_CHUNK + plane * MAX_CHUNKS) + ck
-              if wave == fx.Int32(0):
-                  prev = fx.Int32(0)
-                  if lane == fx.Int32(0):
-                      prev = fx.Int32(comm.atomic_add_agent_acq_rel(
-                          arg_scratch + fx.Int64(cnt_idx) * fx.Int64(4),
-                          fx.Int32(1)))
-                  # prev is valid only in lane0. Broadcast it so the entire wave enters the
-                  # following branch together; PUT is a warp-level collective.
-                  prev = fx.Int32(rocdl.readfirstlane(T.i32, prev.ir_value()))
-                  if (prev + fx.Int32(1)) == n_cta:
-                      # Publish the whole chunk to the NIC with one system fence.
-                      ktrace.range_push("S2 combine post", fx.Int32(plane * 64) + ck)
-                      comm.fence_system_release()
+              if const_expr(dyn_s is not None):
+                  # P1DYN: count only; the chunk's QP owner (owner loop below)
+                  # posts it, so no reducer holds a claimed slice through a post.
+                  if tx == fx.Int32(0):
+                      comm.atomic_add_agent_acq_rel(
+                          arg_scratch + fx.Int64(cnt_idx) * fx.Int64(4), fx.Int32(1))
+              else:
+                  if wave == fx.Int32(0):
+                      prev = fx.Int32(0)
                       if lane == fx.Int32(0):
-                          if const_expr(CNT_RLX):
-                              comm.store_i32_global_system_relaxed(
-                                  arg_scratch + fx.Int64(cnt_idx) * fx.Int64(4), fx.Int32(0))
-                          else:
-                              comm.store_i32_system(
-                                  arg_scratch, cnt_idx, fx.Int32(0))
-                          # Phase 3 reads only the chunk's first token.
-                          # Use a relaxed store: the preceding fence already wrote back data;
-                          # a release store would issue buffer_wbl2 again.
-                          comm.store_i64_global_system_relaxed(
-                              ready_ptr
-                              + fx.Int64(fx.Int32(plane * MAX_TOKENS) + ck_first)
-                              * fx.Int64(8), generation)
-                      if const_expr(plane != local_plane):
-                          if const_expr(CREDIT_ASYNC):  # noqa: SIM102 (preserve staged DSL guards)
-                              # The peer must have consumed generation g-2 from this
-                              # parity slot before this put overwrites it.
-                              ktrace.range_push("wait:s2 return credit", fx.Int32(plane * 64) + ck)
-                              if lane == fx.Int32(0):
-                                  _wait_ready_relaxed(credit_ptr + fx.Int64(peer_index * 8),
-                                                      generation - fx.Int64(2))
-                              ktrace.range_pop()
-                          _qp = ck % fx.Int32(NUM_QP)
-                          _pre = fx.Int32(1) == fx.Int32(0)
-                          if const_expr(PREPOST):
-                              _pre = _wring
-                          _prei = _pre.select(fx.Int32(1), fx.Int32(0))
-                          if _prei != fx.Int32(0):
-                              # PREPOST: the owner posted this chunk's PUT and ready value
-                              # (after CRDEF's credits on QP 0); wait for that, then ring.
-                              if lane == fx.Int32(0):
-                                  _pw = (arg_scratch
-                                         + fx.Int64(S_WQE + peer_index * NUM_QP) * fx.Int64(4)
-                                         + fx.Int64(_qp) * fx.Int64(4))
-                                  _pv = fx.Int32(comm.load_i32_global_system_relaxed(_pw))
-                                  while _pv < fx.Int32(1):
-                                      _pv = fx.Int32(comm.load_i32_global_system_relaxed(_pw))
-                              comm.fence_system_acquire()  # the owner's QP state, as the owner's reap does
-                              _rail.flush_async(dev_comm, _qp, fx.Int32(plane))
-                          if _prei == fx.Int32(0):
-                              _rail.put(dev_comm, _qp, fx.Int32(plane),
-                                  rx_win,
-                                  _rx_off
-                                  + fx.Int64(destination_peer_index * RX_PEER_BYTES)
-                                  + fx.Int64(ck_first) * fx.Int64(RECORD_BYTES),
-                                  accumulator_win,
-                                  _accumulator_off
-                                  + fx.Int64(plane * MAX_TOKENS)
-                                  * fx.Int64(RECORD_BYTES)
-                                  + fx.Int64(ck_first) * fx.Int64(RECORD_BYTES),
-                                  fx.Int64(ck_tok) * fx.Int64(RECORD_BYTES),
-                                  aggregate=True)
-                          ktrace.mark("S2 put", fx.Int32(plane * 64) + ck)
-                          if const_expr(WRING):  # noqa: SIM102 (preserve staged DSL guards)
-                              # This chunk's ready value right behind its data on
-                              # the same QP, and the doorbell now rather than when
-                              # the QP owner gets to it. Only with one chunk per QP
-                              # and plane: no other post on the QP is in flight
-                              # (CALLER_ORDERED contract), except CRDEF's credits
-                              # on ctx 0, which CTA0 stamps as posted.
-                              if _wring & (_prei == fx.Int32(0)):
-                                  _ovf = fx.Int32(0)
-                                  if const_expr(RECV_STATUS):
-                                      _ovf = _node_recv_overflow()
-                                  _rail.put_value(
-                                      dev_comm, _qp, fx.Int32(plane), group_ready_win,
-                                      _group_ready_off + fx.Int64(destination_peer_index * GROUP_PEER_BYTES)
-                                      + fx.Int64(ck) * fx.Int64(8),
-                                      return_generation + fx.Int64(_ovf), aggregate=True)
-                                  if const_expr(CRDEF):  # noqa: SIM102 (preserve staged DSL guards)
-                                      if (_qp == fx.Int32(0)) & (lane == fx.Int32(0)):
-                                          ktrace.range_push("wait:s2 crdef stamp", fx.Int32(plane * 64) + ck)
-                                          _cs = fx.Int32(comm.load_i32_global_system_relaxed(
-                                              arg_scratch + fx.Int64(S_SDMA_EPOCH * 4)))
-                                          while _cs != fx.Int32(generation):
-                                              _cs = fx.Int32(comm.load_i32_global_system_relaxed(
-                                                  arg_scratch + fx.Int64(S_SDMA_EPOCH * 4)))
-                                          ktrace.range_pop()
-                                  _rail.flush_async(dev_comm, _qp, fx.Int32(plane))
-                                  ktrace.mark("S2 ring", fx.Int32(plane * 64) + ck)
-                          fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
-                          ktrace.mark("S2 post", fx.Int32(plane * 64) + ck)
-                          if lane == fx.Int32(0):
-                              comm.atomic_add_agent(
-                                  arg_scratch
-                                  + fx.Int64(S_WQE + peer_index * NUM_QP) * fx.Int64(4)
-                                  + fx.Int64(_qp) * fx.Int64(4),
-                                  fx.Int32(1))
+                          prev = fx.Int32(comm.atomic_add_agent_acq_rel(
+                              arg_scratch + fx.Int64(cnt_idx) * fx.Int64(4),
+                              fx.Int32(1)))
+                      # prev is valid only in lane0. Broadcast it so the entire wave enters the
+                      # following branch together; PUT is a warp-level collective.
+                      prev = fx.Int32(rocdl.readfirstlane(T.i32, prev.ir_value()))
+                      if (prev + fx.Int32(1)) == n_cta:
+                          _p1_post(ck, cnt_idx)
+              return _p1_next
+
+          if const_expr(P1D):
+              # Dynamic part 1 (see P1DYN): slices g in [0, _p1_tot), chunk-major,
+              # P1_SPC per full chunk (only the last chunk may be partial).
+              _p1_ctr = arg_scratch + fx.Int64(S_P1C * 4)
+              _p1_ltok = local_tokens - (total_chunks - fx.Int32(1)) * fx.Int32(CHUNK)
+              _p1_tot = (total_chunks > fx.Int32(0)).select(
+                  (total_chunks - fx.Int32(1)) * fx.Int32(P1_SPC)
+                  + _ceil_div_rt(_p1_ltok * fx.Int32(HPARTS), fx.Int32(P1_SLU)),
+                  fx.Int32(0))
+              # Each of the wgrid workers claims until its first index >= _p1_tot.
+              _p1_lastv = _p1_tot + wgrid - fx.Int32(1)
+
+              def _p1_publish(nx):
+                  # Thread 0 of a worker: the call's final claim resets the counter
+                  # for the next call; then broadcast the claim.
+                  if nx == _p1_lastv:
+                      comm.store_i32_global_system_relaxed(_p1_ctr, fx.Int32(0))
+                  fx.ptr_store(nx, p1_lds)
+
+              if tx == fx.Int32(0):
+                  _p1g0 = _p1_tot  # non-workers (QP owners) take no slice
+                  if is_worker:
+                      _p1g0 = fx.Int32(comm.atomic_add_agent(_p1_ctr, fx.Int32(1)))
+                      if _p1g0 == _p1_lastv:
+                          comm.store_i32_global_system_relaxed(_p1_ctr, fx.Int32(0))
+                  fx.ptr_store(_p1g0, p1_lds)
+              gpu.barrier()
+              _p1g = fx.Int32(rocdl.readfirstlane(T.i32, fx.ptr_load(p1_lds).ir_value()))
+              while _p1g < _p1_tot:
+                  _p1ck = _p1g // fx.Int32(P1_SPC)
+                  _p1s = _p1g - _p1ck * fx.Int32(P1_SPC)
+                  _p1ct = _min_rt(fx.Int32(CHUNK), local_tokens - _p1ck * fx.Int32(CHUNK))
+                  _p1g = _p1_chunk(_p1ck,
+                                   _ceil_div_rt(_p1ct * fx.Int32(HPARTS), fx.Int32(P1_SLU)),
+                                   dyn_s=_p1s)
+              # QP owner bx posts its chunks (bx, bx + NUM_QP, ...) once every slice is
+              # counted: relaxed poll, then a system acquire (the counter's acq_rel adds
+              # form one release sequence, as the last reducer's acq_rel add read it),
+              # then the unchanged post (system release fence before the NIC reads).
+              # Under QPDED the owners take no slice, else they finish theirs first.
+              _p1own = (bx < fx.Int32(NUM_QP)) & (wave == fx.Int32(0))
+              if _p1own:
+                  for ck in range(bx, total_chunks, fx.Int32(NUM_QP)):
+                      cnt_idx = fx.Int32(S_CHUNK + plane * MAX_CHUNKS) + ck
+                      _oct = _min_rt(fx.Int32(CHUNK), local_tokens - ck * fx.Int32(CHUNK))
+                      _own = _ceil_div_rt(_oct * fx.Int32(HPARTS), fx.Int32(P1_SLU))
+                      ktrace.range_push("wait:s2 p1 owner", fx.Int32(plane * 64) + ck)
+                      if lane == fx.Int32(0):
+                          _cw = arg_scratch + fx.Int64(cnt_idx) * fx.Int64(4)
+                          _cv = fx.Int32(comm.load_i32_global_system_relaxed(_cw))
+                          while _cv < _own:
+                              _cv = fx.Int32(comm.load_i32_global_system_relaxed(_cw))
+                      comm.fence_system_acquire()
                       ktrace.range_pop()
+                      _p1_post(ck, cnt_idx)
+          else:
+              for ck in range(ck_start, total_chunks, total_chunks):
+                  _p1_chunk(ck, n_cta)
           if const_expr(plane != local_plane):  # noqa: SIM102
             # One CTA's wave0 per QP rings it once all its WQEs are posted.
             # QPs are independent; this needs no CTA barrier.
