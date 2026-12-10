@@ -918,13 +918,22 @@ def coalesce_reference_routes(ids, weights, *, experts_per_rank, num_experts):
 
 
 def stage2_tile(net, tpr, s1, *, quant="a4w4", gpus_per_node=8):
-    """GEMM2 (kernel1) N tile, resolved exactly as the operator does."""
+    """GEMM2 (kernel1) tile and the layout-derived decisions, resolved exactly
+    as the operator does."""
     from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
+    from aiter.ops.flydsl.kernels.mega_moe_internode.layout import (
+        dispatch_ready_chunks_for,
+    )
     from aiter.ops.flydsl.kernels.mega_moe_internode.mega_moe_internode_config import (
         lookup_tune,
+        select_gemm2_a_look,
         select_gemm2_bm,
         select_gemm2_bn,
         select_gemm2_grid,
+        select_gemm2_tail,
+        select_gemm2_w2_nt,
+        select_p1dyn,
+        select_pad_skip,
         select_stage2_sdma,
     )
 
@@ -953,6 +962,16 @@ def stage2_tile(net, tpr, s1, *, quant="a4w4", gpus_per_node=8):
     bm, _ = select_gemm2_bm(
         tuned, tile_group=s1["tile_group"], remote_first=remote_first, sdma=sdma
     )
+    pad_skip = select_pad_skip(
+        tile_group=s1["tile_group"], split_local=remote_first, gemm2_bm=bm
+    )
+    # Stage1 rail dispatch chunks: two nodes, one ready word per QP (num_qp 4).
+    nodes = EP_SIZE // gpus_per_node
+    dch = (
+        dispatch_ready_chunks_for(tpr, 4, nodes)
+        if min(4, gpus_per_node - 1) == 4
+        else 1
+    )
     # 0 means kernel1 launches the operator's worker_blocks (256) CTAs.
     return {
         "gemm2_bm": bm,
@@ -962,6 +981,21 @@ def stage2_tile(net, tpr, s1, *, quant="a4w4", gpus_per_node=8):
         "intra_comm": ("sdma" if sdma else "xgmi") if remote_first else "-",
         "comm_source": comm_source,
         "source": source,
+        # Derived from the layout and shape (no table column, no env).
+        "pad_skip": pad_skip,
+        "g2_tail": select_gemm2_tail(
+            gemm2_bm=bm, gemm2_bn=bn, sdma=sdma, pad_skip=pad_skip
+        ),
+        "w2_nt": select_gemm2_w2_nt(
+            mtpr=tpr,
+            topk=net["topk"],
+            local_experts=net["experts"] // EP_SIZE,
+            remote_first=remote_first,
+            gemm2_bm=bm,
+        ),
+        "a_look": select_gemm2_a_look(bm) if bm != 128 else 0,
+        "p1dyn": select_p1dyn(split_local=remote_first, sdma=sdma),
+        "dispatch_chunks": dch,
     }
 
 
@@ -992,6 +1026,14 @@ def check_fused_config(stage1_name, stage2_names, comm_quant, tile, s2tile):
     extra = [f for f in lacks if f in stage1_name]
     if extra:
         problems.append(f"fused_stage1 has {extra}, tile config {tile}")
+    # The layout-derived decisions reach the kernels (their name fragments).
+    if s2tile.get("pad_skip") is not None and ("_psk" in stage1_name) != s2tile["pad_skip"]:
+        problems.append(f"fused_stage1 _psk != pad_skip {s2tile['pad_skip']}")
+    dch = s2tile.get("dispatch_chunks")
+    if dch is not None and dch > 1 and f"_dch{dch}" not in stage1_name:
+        problems.append(f"fused_stage1 missing _dch{dch}")
+    if dch == 1 and "_dch" in stage1_name:
+        problems.append("fused_stage1 has _dch, expected dispatch_chunks 1")
     if stage2_names is None:
         return problems
     # A fused stage2 kernel carries both names: megamoe_s2f_<k1>__<k2>.
@@ -1013,6 +1055,10 @@ def check_fused_config(stage1_name, stage2_names, comm_quant, tile, s2tile):
         problems.append(f"expected one megamoe_k2 kernel, got {k2}")
     elif ("_qr8" in k2[0]) != (comm_quant == "fp8"):
         problems.append(f"k2 rail fp8 mismatch: {k2[0]}")
+    elif s2tile.get("p1dyn") is not None and (
+        (f"_p1d{s2tile['p1dyn']}" in k2[0]) != bool(s2tile["p1dyn"])
+    ):
+        problems.append(f"k2 _p1d != p1dyn {s2tile['p1dyn']}: {k2[0][:90]}")
     k1 = [n for n in stage2_names if n.startswith("megamoe_k1")]
     want = (
         f"_t{s2tile['gemm2_bm']}x{s2tile['gemm2_bn']}x256_",
@@ -1026,6 +1072,14 @@ def check_fused_config(stage1_name, stage2_names, comm_quant, tile, s2tile):
         problems.append(
             f"kernel1 missing {[w for w in want if w not in k1[0]]} "
             f"(stage2 tile {s2tile}): {k1[0][:90]}"
+        )
+    elif s2tile.get("g2_tail") is not None and (
+        bool(re.search(r"_tl\d+s\d+", k1[0])) != s2tile["g2_tail"]
+        or ("_psk" in k1[0]) != s2tile["pad_skip"]
+    ):
+        problems.append(
+            f"kernel1 _tl/_psk != g2_tail {s2tile['g2_tail']} / pad_skip "
+            f"{s2tile['pad_skip']}: {k1[0][:90]}"
         )
     return problems
 
@@ -2443,6 +2497,11 @@ def print_case(net, args, rec):
             f"split_local={t1['split_local']} fanout_ctas_per_dest={t1['fanout_ctas_per_dest']} [{t1['source']}]"
             f" | stage2 BM={t2['gemm2_bm']} BN={t2['gemm2_bn']} grid={t2['grid']} [{t2['source']}]"
             f" intra={t2.get('intra_comm', '-')} [{t2.get('comm_source', '-')}]"
+        )
+        p(
+            f"  derived   pad_skip={int(t2.get('pad_skip', 0))} g2_tail={int(t2.get('g2_tail', 0))}"
+            f" w2_nt={int(t2.get('w2_nt', 0))} a_look={t2.get('a_look', '-')}"
+            f" p1dyn={t2.get('p1dyn', '-')} dispatch_chunks={t2.get('dispatch_chunks', '-')}"
         )
         p(f"  kernel    {fused['stage1_kernel']}")
         if fused["checks"]:
