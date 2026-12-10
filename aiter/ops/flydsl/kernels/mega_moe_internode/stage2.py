@@ -1285,6 +1285,10 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                     while t < total_m_blocks:
                         t, slot, m_c, ar_c, e_c, g_c = _g2_new_step(t, slot, m_c, ar_c, e_c, g_c, col)
 
+        def _g2_sgpr(v):
+            # G2_TAIL bounds: wave-uniform values kept in SGPRs (readfirstlane).
+            return fx.Int32(rocdl.readfirstlane(T.i32, fx.Int32(v).ir_value()))
+
         def _g2_tail_loop(t, slot, tl_t0, tl_end, step, resolve):
             # G2_TAIL half tickets [tl_t0, tl_end) (step: ticket stride of one
             # unit): own column first (t >= tl_t0 already), then neighbour ki:
@@ -1344,8 +1348,8 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
             pl_cut = total_m_blocks
             if const_expr(G2_TAIL):
                 pl_a = total_m_blocks - fx.Int32(G2_TAIL_R)
-                pl_t0 = (pl_a > fx.Int32(0)).select(pl_a, fx.Int32(0))
-                pl_end = total_m_blocks + (total_m_blocks - pl_t0)
+                pl_t0 = _g2_sgpr((pl_a > fx.Int32(0)).select(pl_a, fx.Int32(0)))
+                pl_end = _g2_sgpr(total_m_blocks + (total_m_blocks - pl_t0))
                 pl_cut = pl_t0
             m_block = claim()
             slot = fx.Int32(1)
@@ -1925,9 +1929,12 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
                 # local units; as half tickets they span [tl_t0, tl_end).
                 tl_cut = total_m_blocks
                 if const_expr(G2_TAIL):
+                    # Uniform bounds in SGPRs: total_m_blocks comes from a
+                    # vector load, and at t1024 (BM96, 256 VGPRs) two more VGPRs
+                    # live across the local phase spilled the K loops.
                     tl_a = total_m_blocks - fx.Int32(GS * G2_TAIL_R)
-                    tl_t0 = (tl_a > remote_total).select(tl_a, remote_total)
-                    tl_end = total_m_blocks + (total_m_blocks - tl_t0)
+                    tl_t0 = _g2_sgpr((tl_a > remote_total).select(tl_a, remote_total))
+                    tl_end = _g2_sgpr(total_m_blocks + (total_m_blocks - tl_t0))
                     tl_cut = tl_t0
                 t = _gs(claim())
                 slot = fx.Int32(1)
