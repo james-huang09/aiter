@@ -21,6 +21,7 @@ from __future__ import annotations
 import flydsl.compiler as flyc
 import mori.cco.device.flydsl as cco
 from flydsl import expr as fx
+from flydsl.expr import const_expr
 from flydsl._mlir import ir
 from flydsl._mlir.dialects import llvm as _llvm_d
 from flydsl._mlir.dialects import rocdl as _mlir_rocdl
@@ -52,6 +53,7 @@ __all__ = [
     "load_i64_global_system_relaxed",
     "spin_until_ge_i64_sleep_relaxed",
     "spin_until_ge_i64_sleep_rx",
+    "spin_until_ge_i64_system_relaxed",
     "spin_until_ge_i64_system_rx",
     "store_i32_global_system_relaxed",
     "store_i32_system",
@@ -265,17 +267,44 @@ def atomic_add_agent_acq_rel(addr_i64, value):
     ).res
 
 
+def spin_fence() -> bool:
+    """MEGAMOE_INTERNODE_SPIN_FENCE=1: the *_rx spins acquire with a system fence after
+    the relaxed poll that saw the target, instead of reloading the word with an
+    acquire load (one dependent system-scope round trip less per wait; the fence
+    emits the same s_waitcnt + buffer_inv sc0 sc1). Read at trace time; kernels
+    that use the spins carry it in their name."""
+    import os
+
+    return os.environ.get("MEGAMOE_INTERNODE_SPIN_FENCE", "1") != "0"
+
+
 @flyc.jit
 def spin_until_ge_i64_system_rx(addr_i64, expected):
     """Poll as in spin_until_ge_i64_system, using relaxed system loads without buffer_inv.
-    Perform one acquire load after observing the target value, before reading
+    Perform one acquire after observing the target value, before reading
     any protected data. This preserves ordering and invalidates L2 once per wait
     instead of once per polling iteration.
     """
     cur = fx.Int64(load_i64_global_system_relaxed(addr_i64))
     while cur < fx.Int64(expected):
         cur = fx.Int64(load_i64_global_system_relaxed(addr_i64))
-    return fx.Int64(load_i64_global_system(addr_i64))
+    if const_expr(spin_fence()):
+        # The relaxed load that observed the release + this fence = the acquire.
+        fence_system_acquire()
+    else:
+        cur = fx.Int64(load_i64_global_system(addr_i64))
+    return cur
+
+
+@flyc.jit
+def spin_until_ge_i64_system_relaxed(addr_i64, expected):
+    """spin_until_ge_i64_system_rx without any acquire: for a spinning thread that
+    itself issues the acquire fence next (comm.fence_system_acquire, or the wave-0
+    fence of stage1's _cta_acquire when the spinner is thread 0)."""
+    cur = fx.Int64(load_i64_global_system_relaxed(addr_i64))
+    while cur < fx.Int64(expected):
+        cur = fx.Int64(load_i64_global_system_relaxed(addr_i64))
+    return cur
 
 
 @flyc.jit
@@ -296,7 +325,11 @@ def spin_until_ge_i64_sleep_rx(addr_i64, expected, sleep):
     while cur < fx.Int64(expected):
         _mlir_rocdl.s_sleep(sleep)
         cur = fx.Int64(load_i64_global_system_relaxed(addr_i64))
-    return fx.Int64(load_i64_global_system(addr_i64))
+    if const_expr(spin_fence()):
+        fence_system_acquire()
+    else:
+        cur = fx.Int64(load_i64_global_system(addr_i64))
+    return cur
 
 
 @flyc.jit

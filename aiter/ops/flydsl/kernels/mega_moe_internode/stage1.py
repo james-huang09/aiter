@@ -479,6 +479,8 @@ def _compile_stage1(
     # and static group 0.
     # In-kernel handoffs of uncached-window data: L1-only acquires, drain-only releases.
     L1S = comm.UNCACHED_WINDOW
+    # One fence instead of an exit reload in the spins (communication.spin_fence).
+    SPIN_FENCE = comm.spin_fence()
     kernel_name = (
         f"megamoe_stage1_{activation}"
         + (
@@ -509,6 +511,7 @@ def _compile_stage1(
         + ("_f2d" if F2_DYN else "")
         + ("_rp" if group_ready else "")
         + ("_l1s" if L1S else "")
+        + ("_sf" if SPIN_FENCE else "")
         + ("_c1" if buffer_regions else "")
         + (
             f"_vl{gda_peer_stride}l{gda_peer_lane}b{lsa_peer_base}"
@@ -650,6 +653,12 @@ def _compile_stage1(
         )
         # L1S (uncached windows): acquire clears L1 only; release only drains this wave's stores.
         _acquire_fence = comm.invalidate_l1 if L1S else comm.fence_system_acquire
+        # SPIN_FENCE: a spin whose own thread issues the acquire fence right after
+        # (explicit fence, or _cta_acquire with the spinner = thread 0 of wave 0)
+        # polls relaxed and skips the spin's exit acquire (one inv / reload less).
+        _spin_t0 = comm.spin_until_ge_i64_system_relaxed if SPIN_FENCE and not L1S else _spin
+        _sleep_t0 = (comm.spin_until_ge_i64_sleep_relaxed if SPIN_FENCE and not L1S
+                     else comm.spin_until_ge_i64_sleep_rx)
         _release_fence = comm.publish_uncached if L1S else comm.fence_system_release
 
         def _cta_acquire():
@@ -916,7 +925,7 @@ def _compile_stage1(
                 _pub_st(local_addr("launch_ready"), generation)
         else:
             if tx == fx.Int32(0):
-                _spin(
+                _spin_t0(
                     persistent_addr("epoch_gate"),
                     generation,
                 )
@@ -1082,7 +1091,7 @@ def _compile_stage1(
                     rq_mi = (tx + fx.Int32(EO)) * fx.Int32(max_tiles_per_expert) + (
                         rq_c // fx.Int32(GROUP_ROWS)
                     ) * fx.Int32(G)
-                    _spin(
+                    _spin_t0(
                         local_addr("expert_tile_map_ready")
                         + fx.Int64(rq_mi) * fx.Int64(8),
                         generation,
@@ -1135,7 +1144,7 @@ def _compile_stage1(
                             pd_mi = pd_e * fx.Int32(
                                 max_tiles_per_expert
                             ) + pd_k * fx.Int32(G)
-                            _spin(
+                            _spin_t0(
                                 local_addr("expert_tile_map_ready")
                                 + fx.Int64(pd_mi) * fx.Int64(8),
                                 generation,
@@ -1897,7 +1906,7 @@ def _compile_stage1(
             # Seal local padding/permutation at h1 base 0, then wait for comm_eos to seal remote groups.
             if tx == fx.Int32(0):
                 for peer in range_constexpr(GPUS_PER_NODE):
-                    _spin(
+                    _spin_t0(
                         local_addr("comm_eos") + fx.Int64((GPUS_PER_NODE + peer) * 8),
                         generation,
                     )
@@ -2291,7 +2300,7 @@ def _compile_stage1(
                 # Fan ticket 8+local_rank runs phase 1 after its fan1 work; see fanout.
                 # Phase 2 permutation/sortcopy reads local padding and must follow phase 1.
                 if tx == fx.Int32(0):
-                    comm.spin_until_ge_i64_sleep_rx(
+                    _sleep_t0(
                         local_addr("h1_local_eos"), generation, 127
                     )
                 _cta_acquire()
@@ -2300,7 +2309,7 @@ def _compile_stage1(
                 # merge into one happens-before chain. The publishing thread
                 # itself must acquire all eight communication-role releases.
                 for peer in range_constexpr(GPUS_PER_NODE):
-                    _spin(local_addr("comm_eos") + fx.Int64(peer * 8), generation)
+                    _spin_t0(local_addr("comm_eos") + fx.Int64(peer * 8), generation)
             _cta_acquire()
             if const_expr(split_local):
                 # Remote groups; also fill local tails deferred by lazy_pad.
@@ -2339,7 +2348,7 @@ def _compile_stage1(
             if tx == fx.Int32(0):
                 if const_expr(group_ready):
                     for mask_plane in range_constexpr(NODES):
-                        _spin(
+                        _spin_t0(
                             local_addr("node_mask_ready") + fx.Int64(mask_plane * 8),
                             generation,
                         )
@@ -2766,7 +2775,7 @@ def _compile_stage1(
                         local_addr("h1_queue_eos"), generation, 127
                     )
                 else:
-                    comm.spin_until_ge_i64_sleep_rx(
+                    _sleep_t0(
                         local_addr("h1_queue_eos"), generation, 127
                     )
             if const_expr(gen_lds):
