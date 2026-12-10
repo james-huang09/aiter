@@ -386,6 +386,12 @@ def _compile_stage1(
     # rail wait, remote groups of the same experts after it).
     # Default on at mtpr 512 only (same-session A/B 12-10: 512 -2.2%, 1024 +1.3%).
     G1_W1C = bool(_g1_switch("G1_W1C", int(MAX_TOKENS == 512)))
+    # G1_BDEF (k2, GEMM1 WAR s_nop): B refill of J after the MFMA cluster of
+    # J+1 (BM32/BM64 K loop only, see _gemm1_body_m16 b_defer).
+    G1_BDEF = bool(_g1_switch("G1_BDEF", 0))
+    # PAD_HOIST (k2, asmaudit leftover): _seal_pad_par loads the head tile map
+    # and fallback input row with the expert count, not inside the pad loop.
+    PAD_HOIST = bool(_g1_switch("PAD_HOIST", 0))
     _RQ_PENDING = -2
 
     kh_tile = BK if A_DTYPE == "fp8" else BK // 2
@@ -553,6 +559,8 @@ def _compile_stage1(
         + (f"_w1w{G1_WARM}" if G1_WARM else "")
         + ("_sgen" if G1_SGEN else "")
         + ("_w1c" if G1_W1C else "")
+        + ("_bdf" if G1_BDEF else "")
+        + ("_phx" if PAD_HOIST else "")
         + ("_recv_status" if BOUNDED_RECV else "")
         # Compile rail CQ polling in CCQE mode.
         + ("_ccqe" if _rail_ccqe() else "")
@@ -1825,9 +1833,26 @@ def _compile_stage1(
             if tx < fx.Int32(LOCAL_EXPERTS * SPL):
                 pe = tx // fx.Int32(SPL)
                 pl = tx - pe * fx.Int32(SPL)
+                if const_expr(PAD_HOIST):
+                    # Head tile map + its first input row do not depend on
+                    # count: issued with it (2 dependent round trips, was 3).
+                    h_map_row0 = (pe + fx.Int32(EO)) * fx.Int32(max_tiles_per_expert)
+                    # A relaxed atomic load: LLVM's MachineSink moved a plain
+                    # buffer_load into the pad branch, after the count wait.
+                    h_head = fx.Int32(comm.load_i32_global_system_relaxed(
+                        local_addr("expert_tile_map") + fx.Int64(h_map_row0) * fx.Int64(4)))
                 count = buffer_ops.buffer_load(
                     expert_count, pe + fx.Int32(EO), vec_width=1, dtype=T.i32
                 )
+                if const_expr(PAD_HOIST):
+                    # count == 0: h_head may be stale (expert without tiles);
+                    # read row 0 instead, the value is selected away below.
+                    h_fallback = buffer_ops.buffer_load(
+                        buffer_ops.create_buffer_resource_from_addr(
+                            local_addr("tile_row_input")),
+                        (count > fx.Int32(0)).select(h_head, fx.Int32(0)) * fx.Int32(BM),
+                        vec_width=1, dtype=T.i32,
+                    )
                 alloc_tiles = _alloc_tiles_for(count)
                 first_pad_tile = count // fx.Int32(BM)
                 tile_map_res = buffer_ops.create_buffer_resource_from_addr(
@@ -1848,17 +1873,25 @@ def _compile_stage1(
                     physical = buffer_ops.buffer_load(
                         tile_map_res, map_index, vec_width=1, dtype=T.i32
                     )
-                    head_physical = buffer_ops.buffer_load(
-                        tile_map_res, map_row0, vec_width=1, dtype=T.i32
-                    )
-                    fallback_input = buffer_ops.buffer_load(
-                        inputs, head_physical * fx.Int32(BM), vec_width=1, dtype=T.i32
-                    )
+                    if const_expr(PAD_HOIST):
+                        # Select on physical too (a tile index, always >= 0): a
+                        # select on count alone is hoisted out of the loop and
+                        # waits for h_fallback before physical is issued.
+                        fallback_input = ((count > fx.Int32(0)) & (physical >= fx.Int32(0))).select(
+                            h_fallback, fx.Int32(0))
+                    else:
+                        head_physical = buffer_ops.buffer_load(
+                            tile_map_res, map_row0, vec_width=1, dtype=T.i32
+                        )
+                        fallback_input = buffer_ops.buffer_load(
+                            inputs, head_physical * fx.Int32(BM), vec_width=1, dtype=T.i32
+                        )
                     # static_g0: a zero-row expert has no first row. Point padding at source row 0;
                     # its source is invalid, so the computed result is never consumed.
-                    fallback_input = (count > fx.Int32(0)).select(
-                        fallback_input, fx.Int32(0)
-                    )
+                    if const_expr(not PAD_HOIST):
+                        fallback_input = (count > fx.Int32(0)).select(
+                            fallback_input, fx.Int32(0)
+                        )
                     row_start = (pad_tile == first_pad_tile).select(
                         count % fx.Int32(BM), fx.Int32(0)
                     )
@@ -2632,6 +2665,7 @@ def _compile_stage1(
                 a_dtype=A_DTYPE,
                 epi_all=G1_EPI,
                 w1_aux=0 if G1_W1C else 2,
+                b_defer=G1_BDEF,
                 **hooks,
             )
             if const_expr(group_ready):
