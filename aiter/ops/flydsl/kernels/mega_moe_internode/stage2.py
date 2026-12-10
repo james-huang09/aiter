@@ -545,11 +545,15 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
     # GEMM2 K loop: A fragments read G2_ALOOK fragments ahead of their MFMAs
     # (0: all of a step's fragments up front), A read addresses folded into the
     # ds_read offset, and the W2 register stage count.
-    G2_ALOOK = int(os.environ.get("MEGAMOE_INTERNODE_G2_ALOOK", "0")) if G2_PIPE else 0
-    G2_AFOLD = G2_PIPE and os.environ.get("MEGAMOE_INTERNODE_G2_AFOLD", "0") != "0"
+    # Defaults (A/B g2k_1210b, M4 EP16): ALOOK=2 when GBM >= 64 (without it
+    # BM64/96 spill in the K loop; tuned BM64 @t256 -6.6%, BM96 @t512/1024
+    # -1..-2%), 0 at BM32 (flat); AFOLD and BSOFF on (flat or better).
+    _alook = os.environ.get("MEGAMOE_INTERNODE_G2_ALOOK", "auto")
+    G2_ALOOK = (int(_alook) if _alook != "auto" else (2 if int(gemm2_bm) >= 64 else 0)) if G2_PIPE else 0
+    G2_AFOLD = G2_PIPE and os.environ.get("MEGAMOE_INTERNODE_G2_AFOLD", "1") != "0"
     G2_BSTAGES = int(os.environ.get("MEGAMOE_INTERNODE_G2_BSTAGES", str(G2_BSTAGES)))
     # W2 loads: wave-uniform offset in soffset, one shared lane voffset VGPR.
-    G2_BSOFF = G2_PIPE and os.environ.get("MEGAMOE_INTERNODE_G2_BSOFF", "0") != "0"
+    G2_BSOFF = G2_PIPE and os.environ.get("MEGAMOE_INTERNODE_G2_BSOFF", "1") != "0"
     lds_packed_off = compute_lds_bytes
     lds_weight_off = lds_packed_off + GBM * 4
     lds_peer_off = lds_weight_off + GBM * 4
