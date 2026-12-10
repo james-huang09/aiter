@@ -481,6 +481,14 @@ def _compile_stage1(
     L1S = comm.UNCACHED_WINDOW
     # One fence instead of an exit reload in the spins (communication.spin_fence).
     SPIN_FENCE = comm.spin_fence()
+    # SEAL_PAR: thread 0 polls all of a sealer's peer words (comm_eos x8,
+    # node_mask_ready xNODES) with back-to-back relaxed loads and loops on their
+    # minimum, instead of one spin per word (each a dependent system-load round
+    # trip even when the word is already there). The acquire that follows each
+    # group (_cta_acquire / fence_system_acquire) is unchanged. Needs the relaxed
+    # spins (SPIN_FENCE, no L1S); otherwise the serial spins are kept.
+    SEAL_PAR = (os.environ.get("MEGAMOE_INTERNODE_SEAL_PAR", "1") != "0"
+                and SPIN_FENCE and not L1S)
     kernel_name = (
         f"megamoe_stage1_{activation}"
         + (
@@ -512,6 +520,7 @@ def _compile_stage1(
         + ("_rp" if group_ready else "")
         + ("_l1s" if L1S else "")
         + ("_sf" if SPIN_FENCE else "")
+        + ("_spar" if SEAL_PAR else "")
         + ("_c1" if buffer_regions else "")
         + (
             f"_vl{gda_peer_stride}l{gda_peer_lane}b{lsa_peer_base}"
@@ -660,6 +669,27 @@ def _compile_stage1(
         _sleep_t0 = (comm.spin_until_ge_i64_sleep_relaxed if SPIN_FENCE and not L1S
                      else comm.spin_until_ge_i64_sleep_rx)
         _release_fence = comm.publish_uncached if L1S else comm.fence_system_release
+
+        def _min_poll(addrs):
+            # All loads issue before the first wait (relaxed, no dependency).
+            vals = [fx.Int64(comm.load_i64_global_system_relaxed(addrs[i]))
+                    for i in range_constexpr(len(addrs))]
+            cur = vals[0]
+            for i in range_constexpr(1, len(addrs)):
+                cur = (vals[i] < cur).select(vals[i], cur)
+            return cur
+
+        def _spin_all_par(addrs, expected):
+            cur = _min_poll(addrs)
+            while cur < fx.Int64(expected):
+                cur = _min_poll(addrs)
+
+        def _spin_all_ser(addrs, expected):
+            for i in range_constexpr(len(addrs)):
+                _spin_t0(addrs[i], expected)
+
+        # Relaxed multi-word spin of thread 0; the caller issues the acquire.
+        _spin_all_t0 = _spin_all_par if SEAL_PAR else _spin_all_ser
 
         def _cta_acquire():
             """Acquire for the whole CTA after polling: barrier, wave0 acquire, barrier.
@@ -1905,11 +1935,11 @@ def _compile_stage1(
             # Phase 1: eight local_eos values mean all local rows have arrived and counts are final.
             # Seal local padding/permutation at h1 base 0, then wait for comm_eos to seal remote groups.
             if tx == fx.Int32(0):
-                for peer in range_constexpr(GPUS_PER_NODE):
-                    _spin_t0(
-                        local_addr("comm_eos") + fx.Int64((GPUS_PER_NODE + peer) * 8),
-                        generation,
-                    )
+                _spin_all_t0(
+                    [local_addr("comm_eos") + fx.Int64((GPUS_PER_NODE + peer) * 8)
+                     for peer in range_constexpr(GPUS_PER_NODE)],
+                    generation,
+                )
             _cta_acquire()
             fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
             gpu.barrier()
@@ -2308,8 +2338,10 @@ def _compile_stage1(
                 # Independent lane acquires followed by a CTA barrier do not
                 # merge into one happens-before chain. The publishing thread
                 # itself must acquire all eight communication-role releases.
-                for peer in range_constexpr(GPUS_PER_NODE):
-                    _spin_t0(local_addr("comm_eos") + fx.Int64(peer * 8), generation)
+                _spin_all_t0(
+                    [local_addr("comm_eos") + fx.Int64(peer * 8)
+                     for peer in range_constexpr(GPUS_PER_NODE)],
+                    generation)
             _cta_acquire()
             if const_expr(split_local):
                 # Remote groups; also fill local tails deferred by lazy_pad.
@@ -2347,11 +2379,10 @@ def _compile_stage1(
             gpu.barrier()
             if tx == fx.Int32(0):
                 if const_expr(group_ready):
-                    for mask_plane in range_constexpr(NODES):
-                        _spin_t0(
-                            local_addr("node_mask_ready") + fx.Int64(mask_plane * 8),
-                            generation,
-                        )
+                    _spin_all_t0(
+                        [local_addr("node_mask_ready") + fx.Int64(mask_plane * 8)
+                         for mask_plane in range_constexpr(NODES)],
+                        generation)
                     comm.fence_system_acquire()
                 buffer_ops.buffer_store(
                     tiles * fx.Int32(BM),
