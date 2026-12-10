@@ -275,7 +275,7 @@ def spin_fence() -> bool:
     that use the spins carry it in their name."""
     import os
 
-    return os.environ.get("MEGAMOE_INTERNODE_SPIN_FENCE", "0") != "0"
+    return os.environ.get("MEGAMOE_INTERNODE_SPIN_FENCE", "1") != "0"
 
 
 @flyc.jit

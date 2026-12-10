@@ -2010,7 +2010,7 @@ def compile_stage2_node_combine(
     # RQ_DPP (MEGAMOE_INTERNODE_RQ_DPP): the node partial's 1x32 block max by two DPP
     # quad steps and the E8M0 derived in every lane (_fp8_encode8_quad, bit-identical)
     # instead of three dependent ds_bpermute round trips per unit (_fp8_encode8).
-    RQ_DPP = RAIL_FP8 and os.environ.get("MEGAMOE_INTERNODE_RQ_DPP", "0") != "0"
+    RQ_DPP = RAIL_FP8 and os.environ.get("MEGAMOE_INTERNODE_RQ_DPP", "1") != "0"
     # PREPOST (MEGAMOE_INTERNODE_PREPOST, WRING only): each QP owner posts its chunk's
     # remote-plane PUT and ready value (doorbell unrung) right after the arrival wait,
     # while the work CTAs reduce; the chunk's last reducer then only waits for that
@@ -2018,13 +2018,13 @@ def compile_stage2_node_combine(
     # (12-09 ktrace t128: "combine post" 13.1 us after the reduce); the NIC reads the
     # source only after the doorbell, which still follows the chunk's release fence.
     # S_WQE[peer][qp] counts: owner posted (1), worker rang (2); Phase 2 resets it.
-    PREPOST = WRING and os.environ.get("MEGAMOE_INTERNODE_PREPOST", "0") != "0"
+    PREPOST = WRING and os.environ.get("MEGAMOE_INTERNODE_PREPOST", "1") != "0"
     # CNT_RLX (MEGAMOE_INTERNODE_CNT_RLX): bookkeeping words without release/acquire.
     # The Phase 1 chunk-counter reset follows the chunk's release fence (a release store
     # repeated its buffer_wbl2 sc0 sc1); the Phase 2 S_WQE reset and, with CRDEF (no
     # finalization reads S_FINAL), the Phase 3 per-chunk / final counters only count
     # (as with L1S): the next generation reads them after the kernel boundary.
-    CNT_RLX = os.environ.get("MEGAMOE_INTERNODE_CNT_RLX", "0") != "0"
+    CNT_RLX = os.environ.get("MEGAMOE_INTERNODE_CNT_RLX", "1") != "0"
     P3_RLX = L1S or (CNT_RLX and CRDEF)
     _POLL64 = comm.load_i64_global_system_relaxed
     _POLL32 = comm.load_i32_global_system_relaxed
