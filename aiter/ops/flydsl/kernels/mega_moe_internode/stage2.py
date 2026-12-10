@@ -527,6 +527,13 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
     EPI_PITCH = _epi_switch("EPI_PITCH", False)
     EPI_DRAIN = _epi_switch("EPI_DRAIN", True) or bool(sdma) or bool(token_ready)
     EPI_P = BN + 4 if EPI_PITCH else BN
+    # CLR_RLX: the last arriver clears its num_n_blocks+1..2 claim words after one
+    # system release fence with relaxed system stores (a release store is that
+    # fence + a relaxed store; the trailing fence still orders the clears before
+    # the peer arrival publish). 0 = one release store per word: LLVM emits
+    # buffer_wbl2 sc0 sc1 + vmcnt(0) per word, ~57 serial round trips in front
+    # of the arrival publish.
+    CLR_RLX = _epi_switch("CLR_RLX", True)
     compute_lds_bytes = max(NPAIR * GBM * EPI_P * 4, aStages * GBM * KH_TILE_A)
     # A scales in LDS (one DMA per unit, past the A ring, inside the epilogue
     # slab): every K step reads them from LDS instead of a global load per wave.
@@ -752,6 +759,7 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
         + ("o" if G2_BSOFF else "")
         + ("_ep4" if EPI_PITCH else "")
         + ("" if EPI_DRAIN else "_edp")
+        + ("_clr" if CLR_RLX else "")
         + "_xcc"
         + "_de_" + "_".join(str(v) for v in epoch_planes)
         # Symbols cannot contain '-'; encode negative strides with an m prefix.
@@ -1878,9 +1886,15 @@ def compile_mega_moe_stage2(*, model_dim: int, inter_dim: int, experts: int, top
             done_ptr = arg_arrival_count + fx.Int64((claim_word + num_n_blocks_c) * 4)
             done = fx.Int32(comm.atomic_add_agent(done_ptr, fx.Int32(1)))
             if done == target - fx.Int32(1):
-                for _w in range_constexpr(num_n_blocks_c + (2 if remote_first else 1)):
-                    comm.store_i32_system(
-                        arg_arrival_count + fx.Int64(claim_word * 4), fx.Int32(_w), fx.Int32(0))
+                if const_expr(CLR_RLX):
+                    comm.fence_system_release()
+                    for _w in range_constexpr(num_n_blocks_c + (2 if remote_first else 1)):
+                        comm.store_i32_global_system_relaxed(
+                            arg_arrival_count + fx.Int64((claim_word + _w) * 4), fx.Int32(0))
+                else:
+                    for _w in range_constexpr(num_n_blocks_c + (2 if remote_first else 1)):
+                        comm.store_i32_system(
+                            arg_arrival_count + fx.Int64(claim_word * 4), fx.Int32(_w), fx.Int32(0))
                 comm.fence_system_release()
                 for _p in range_constexpr(gpus_per_node):
                     peer = fx.Int64(fx.ptr_load(lds_typed_ptr(
