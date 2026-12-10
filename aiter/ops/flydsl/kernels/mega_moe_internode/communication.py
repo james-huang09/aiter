@@ -416,12 +416,14 @@ def _window_add_op():
 # MORI-CCO-GUIDE "WindowSignalSet ... don't use relaxed ordering").  Every flag
 # word keeps one writer, which adds (new absolute value - previous absolute
 # value), so the word holds exactly the value the WRITE stored and the
-# receivers' ``>=`` polls are unchanged.  Chosen once per process, on the host
-# at import: older MORI has no WINDOW_ADD and keeps the WRITE flags, and
-# ``MORI_EP_DISABLE_RDMA_ATOMICS`` (read as MORI reads it; every rank must
-# agree, as for MORI-EP) selects the WRITE flags for NICs whose RDMA atomics
-# into GPU memory fail.  The WRITE flags need in-order NIC writes, so they
-# refuse ``MORI_IB_ENABLE_RELAXED_ORDERING=1`` (check_flag_ordering).
+# receivers' ``>=`` polls are unchanged.  The fetch-add is a non-posted
+# round trip at the responder, so the atomic flags cost 4-10 us per call at
+# small TPR (M4 EP16, ROCm 7.14) and are used only where the WRITE flags are
+# unsafe: with ``MORI_IB_ENABLE_RELAXED_ORDERING=1`` (relaxed-ordering window
+# MRs).  Chosen once per process, on the host at import; every rank must agree.
+# The WRITE flags need in-order NIC writes, so relaxed ordering without atomic
+# flags (older MORI without WINDOW_ADD, or ``MORI_EP_DISABLE_RDMA_ATOMICS``,
+# read as MORI reads it) is refused (check_flag_ordering).
 # Virtual (same-host LSA) peers always keep the WRITE path.
 def _rdma_atomics_disabled():
     """MORI_EP_DISABLE_RDMA_ATOMICS as MORI reads it (dispatch_combine_v2
@@ -444,19 +446,21 @@ def _relaxed_ordering_enabled():
 
 _WINDOW_ADD = _window_add_op()
 ATOMIC_FLAGS = (
-    _WINDOW_ADD is not None and _DOORBELL is not None and not _rdma_atomics_disabled()
+    _WINDOW_ADD is not None
+    and _DOORBELL is not None
+    and _relaxed_ordering_enabled()
+    and not _rdma_atomics_disabled()
 )
 
 
 def check_flag_ordering():
-    """Mirror of MORI-EP's check: MORI_EP_DISABLE_RDMA_ATOMICS (WRITE flags)
-    with relaxed-ordering window MRs is refused."""
-    if _rdma_atomics_disabled() and _relaxed_ordering_enabled():
+    """Mirror of MORI-EP's check: WRITE flags with relaxed-ordering window MRs
+    are refused."""
+    if _relaxed_ordering_enabled() and not ATOMIC_FLAGS:
         raise ValueError(
-            "MegaMoEInternode: MORI_EP_DISABLE_RDMA_ATOMICS with "
-            "MORI_IB_ENABLE_RELAXED_ORDERING=1 (the rail ready/credit flags are then "
-            "RDMA WRITEs, and with relaxed ordering a WRITE flag may become visible "
-            "before its data)"
+            "MegaMoEInternode: MORI_IB_ENABLE_RELAXED_ORDERING=1 needs the atomic rail "
+            "flags (MORI WINDOW_ADD, MORI_EP_DISABLE_RDMA_ATOMICS unset): with WRITE "
+            "flags and relaxed ordering a flag may become visible before its data"
         )
 
 
