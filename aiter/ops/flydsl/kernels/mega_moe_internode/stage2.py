@@ -194,6 +194,11 @@ def p2p_scatter_epilog(lds_acc_base, accm, n_block_idx, wave, lane, *, N_OUT, BM
     if NW == 8 and not n_split:
         lds_acc_base = lds_acc_base + (wave // fx.Int32(4)) * fx.Int32(EP * PITCH * 4)
         wave = wave % fx.Int32(4)
+    if n_split:
+        # Opaque per-unit zero, see gemm2_compute_pipe(n_split).
+        _opq = (n_block_idx < fx.Int32(0)).select(n_block_idx, fx.Int32(0))
+        lane = lane + _opq
+        wave = wave + _opq
     wave_n = BN // 8 if n_split else BN // 4
     numAccN = wave_n // 16
     lane_div_16 = lane // 16

@@ -121,6 +121,13 @@ def gemm2_compute_pipe(
     A_AHEAD = aStages - 1  # A DMA runs this many K steps ahead
     if const_expr(n_split):
         assert NW == 8 and BN == 128
+        # Opaque per-unit zero (bx_i32 >= 0): the half body's lane/wave
+        # addresses stay per-unit values. As loop invariants MachineLICM hoists
+        # them to kernel entry, live across the full-unit K loops (t256..1024:
+        # 36..136 VGPR spills, scratch inside the K loop; t128 +26 VGPR).
+        _opq = (bx_i32 < fx.Int32(0)).select(bx_i32, fx.Int32(0))
+        lane = lane + _opq
+        wave = wave + _opq
     wave_c = wave % fx.Int32(4) if (NW == 8 and not n_split) else wave
     WN = BN // 8 if n_split else BN // 4  # columns per wave
     KH_TILE_A = BK // a_pack  # A bytes per row and K tile: 256 (fp8) / 128 (fp4)
