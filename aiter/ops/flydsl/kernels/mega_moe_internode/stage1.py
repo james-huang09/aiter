@@ -1744,11 +1744,10 @@ def _compile_stage1(
                     # Head tile map + its first input row do not depend on
                     # count: issued with it (2 dependent round trips, was 3).
                     h_map_row0 = (pe + fx.Int32(EO)) * fx.Int32(max_tiles_per_expert)
-                    h_head = buffer_ops.buffer_load(
-                        buffer_ops.create_buffer_resource_from_addr(
-                            local_addr("expert_tile_map")),
-                        h_map_row0, vec_width=1, dtype=T.i32,
-                    )
+                    # A relaxed atomic load: LLVM's MachineSink moved a plain
+                    # buffer_load into the pad branch, after the count wait.
+                    h_head = fx.Int32(comm.load_i32_global_system_relaxed(
+                        local_addr("expert_tile_map") + fx.Int64(h_map_row0) * fx.Int64(4)))
                 count = buffer_ops.buffer_load(
                     expert_count, pe + fx.Int32(EO), vec_width=1, dtype=T.i32
                 )
