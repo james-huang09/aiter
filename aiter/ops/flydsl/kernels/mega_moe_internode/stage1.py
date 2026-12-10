@@ -2099,6 +2099,31 @@ def _compile_stage1(
                 pn_dest.select(fanout_shard - fx.Int32(1), fanout_shard),
             )
             # One CTA posts and rings each QP's doorbell, as kernel2 DBCTAS does: ticket q handles QP q.
+            def _local_eos_arrive():
+                # split_local: one arrival on dest's local-half shard counter; the
+                # last of fan_stride publishes local_eos (acq_rel join, release, store).
+                _ldone = (
+                    local_addr("fanout_shard_done")
+                    + fx.Int64(GPUS_PER_NODE * 4)
+                    + fx.Int64(dest) * fx.Int64(4)
+                )
+                _lprev = fx.Int32(
+                    comm.atomic_add_system_acq_rel(_ldone, fx.Int32(1))
+                )
+                if _lprev + fx.Int32(1) == fan_stride:
+                    comm.atomic_add_agent(_ldone, fx.Int32(0) - fan_stride)
+                    comm.fence_system_release()
+                    comm.store_i64_global_system_relaxed(
+                        _peer_addr(dest, "comm_eos")
+                        + fx.Int64((GPUS_PER_NODE + local_rank) * 8),
+                        generation,
+                    )
+
+            if const_expr(split_local and DCH > 1):
+                # DCH posts take ~4x longer (one put + ready + flush per chunk); posters
+                # copy no local rows, so they count toward dest's local_eos up front.
+                if pn_self & (tx == fx.Int32(0)):
+                    _local_eos_arrive()
             if pn_self & (wave == fx.Int32(0)):
                 _rail_post(ticket - fx.Int32(1))
             ktrace.range_push("wait:s1 launch ready", dest)
@@ -2143,23 +2168,13 @@ def _compile_stage1(
                 # It travels only over xGMI, independent of the rail, adding no inter-node wait cycle.
                 fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
                 gpu.barrier()
-                if tx == fx.Int32(0):
-                    _ldone = (
-                        local_addr("fanout_shard_done")
-                        + fx.Int64(GPUS_PER_NODE * 4)
-                        + fx.Int64(dest) * fx.Int64(4)
-                    )
-                    _lprev = fx.Int32(
-                        comm.atomic_add_system_acq_rel(_ldone, fx.Int32(1))
-                    )
-                    if _lprev + fx.Int32(1) == fan_stride:
-                        comm.atomic_add_agent(_ldone, fx.Int32(0) - fan_stride)
-                        comm.fence_system_release()
-                        comm.store_i64_global_system_relaxed(
-                            _peer_addr(dest, "comm_eos")
-                            + fx.Int64((GPUS_PER_NODE + local_rank) * 8),
-                            generation,
-                        )
+                if const_expr(DCH > 1):
+                    # Posters already arrived before posting (see _local_eos_arrive).
+                    if (tx == fx.Int32(0)) & (pn_self.select(fx.Int32(1), fx.Int32(0)) == fx.Int32(0)):
+                        _local_eos_arrive()
+                else:
+                    if tx == fx.Int32(0):
+                        _local_eos_arrive()
             if const_expr(early_local_gmm):  # noqa: SIM102
                 # Seal local groups after intra-node fanout; this does not wait
                 # for remote fanout and stays outside the rail-post pool.
