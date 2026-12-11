@@ -1250,14 +1250,9 @@ class MegaMoEInternode:
     def _shared_mode(self) -> str:
         """Where the shared units run: tune-table field ``shared_mode``, else
         the host rule (see SHARED_MODES in shared_experts.py)."""
-        import os
-
-        # Experiment switch for the pre/post A/B; removed once the rule is set.
-        mode = os.environ.get("MEGAMOE_INTERNODE_SHARED_MODE", "")
-        if not mode:
-            tuned = (self._s2_tuned or {}).get("shared_mode")
-            mode = tuned if isinstance(tuned, str) and tuned else (
-                "post" if self._s1_tile["split_local"] else "pre")
+        tuned = (self._s2_tuned or {}).get("shared_mode")
+        mode = tuned if isinstance(tuned, str) and tuned else (
+            "post" if self._s1_tile["split_local"] else "pre")
         if mode not in SHARED_MODES:
             raise ValueError(f"shared mode must be one of {SHARED_MODES}, got {mode!r}")
         return mode

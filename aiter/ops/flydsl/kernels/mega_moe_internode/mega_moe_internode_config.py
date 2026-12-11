@@ -404,6 +404,8 @@ def _validate_tune(row: dict, where: str) -> None:
     """Validate the paired Stage1 and Stage2 parameters in one CSV row."""
     _validate_stage1(row, where)
     _validate_stage2(row, where)
+    if row.get("shared_mode", "") not in ("", "pre", "post"):
+        raise ValueError(f"{where}: shared_mode must be pre, post or empty (got {row['shared_mode']!r})")
 
 
 TUNE_TABLE = _TuneTable(
@@ -417,6 +419,8 @@ TUNE_TABLE = _TuneTable(
         ("gemm2_bm", 0),
         ("gemm2_bk", 0),
         ("intra_comm", ""),
+        # fused shared experts: where the shared units run ("" = host rule)
+        ("shared_mode", ""),
     ),
 )
 
